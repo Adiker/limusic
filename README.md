@@ -144,7 +144,7 @@ Discord.
   </a>
 </p>
 
-[Stable release](https://github.com/Adiker/limusic/releases/latest) · [v1.5.0-rc.1 installers](https://github.com/Adiker/limusic/releases/tag/v1.5.0-rc.1#assets)
+[Stable release](https://github.com/Adiker/limusic/releases/latest) · [v1.5.0-rc.3 installers](https://github.com/Adiker/limusic/releases/tag/v1.5.0-rc.3#assets)
 
 **Upgrading from an older fork beta?** Back up your Limusic data, then download and install the
 release candidate manually once. Older installations cannot verify the new updater signing key.
@@ -152,6 +152,7 @@ See the [transition guide](docs/UPDATER-TRANSITION.md).
 
 The table and community packages below refer to [upstream Limusic](https://github.com/SimoHypers/limusic/releases/latest).
 For this fork, use the assets listed on its release page.
+The fork’s RC builds provide an AppImage for Linux and a setup EXE for Windows; they do not include `.deb` or `.msi` installers.
 
 | Platform | File | Notes |
 |---|---|---|
