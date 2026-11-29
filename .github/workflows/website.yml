@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.first_deployment.outputs.page_url || steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -40,5 +40,13 @@ jobs:
       - uses: actions/upload-pages-artifact@v3
         with:
           path: website/dist
+      # Artifact metadata can take time to become visible after upload.
+      - id: first_deployment
+        uses: actions/deploy-pages@v4
+        continue-on-error: true
+      - name: Wait for artifact metadata
+        if: steps.first_deployment.outcome == 'failure'
+        run: sleep 15
       - id: deployment
+        if: steps.first_deployment.outcome == 'failure'
         uses: actions/deploy-pages@v4
