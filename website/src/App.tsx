@@ -39,7 +39,7 @@ import SplitText from '@/components/SplitText'
 import AnimatedContent from '@/components/AnimatedContent'
 import FadeContent from '@/components/FadeContent'
 import SpotlightCard from '@/components/SpotlightCard'
-import { useGitHub, detectOS, REPO_URL, RELEASES_URL, ANDROID_REPO_URL, ANDROID_RELEASES_URL } from '@/lib/github'
+import { useGitHub, detectOS, REPO_URL, RELEASES_URL, ANDROID_REPO_URL } from '@/lib/github'
 
 import logo from '@/assets/logo.png'
 import screenPlaylist from '@/assets/screen-playlist.webp'
@@ -54,7 +54,6 @@ import androidLyrics from '@/assets/android-lyrics.webp'
 
 const SPOTLIGHT = 'rgba(229, 72, 110, 0.16)' as const
 const WEBLATE_URL = 'https://hosted.weblate.org/engage/limusic/'
-const AUR_URL = 'https://aur.archlinux.org/packages/limusic-bin'
 const KOFI_URL = 'https://ko-fi.com/simohypers'
 const DISCORD_URL = 'https://discord.gg/jWWydPV3FF'
 const BUILD_DOCS_URL = `${REPO_URL}/blob/master/docs/BUILD-PLATFORMS.md`
@@ -312,7 +311,7 @@ function Hero({
               className="flex items-center gap-2.5 rounded-full bg-primary-bright px-7 py-3.5 font-semibold text-primary-foreground shadow-lg shadow-primary/40 transition-transform hover:scale-105"
             >
               <HugeiconsIcon icon={PlayIcon} size={20} strokeWidth={2} fill="currentColor" />
-              Download for {osLabel}
+              {android ? 'Browse desktop releases' : `Download for ${osLabel}`}
             </a>
             <a
               href={android ? ANDROID_REPO_URL : REPO_URL}
@@ -423,7 +422,7 @@ function Screens() {
   )
 }
 
-function Android({ info, lead }: { info: ReturnType<typeof useGitHub>; lead: boolean }) {
+function Android({ lead }: { lead: boolean }) {
   return (
     <section id="android" className={`mx-auto max-w-6xl scroll-mt-20 px-4 sm:px-6 ${lead ? 'pt-12' : 'pt-32'}`}>
       <div className="flex flex-col items-center gap-14 lg:flex-row lg:gap-16">
@@ -433,7 +432,7 @@ function Android({ info, lead }: { info: ReturnType<typeof useGitHub>; lead: boo
             {lead ? 'Limusic for Android' : 'In your pocket too'}
           </h2>
           <p className="mt-4 leading-relaxed text-muted-foreground">
-            Limusic for Android is a native app with the same ad-free playback, signed in to the
+            The upstream Android app is a separate project with ad-free playback, signed in to the
             same YouTube Music library, with word-by-word lyrics, Last.fm, Discord and the themes
             from the desktop.
           </p>
@@ -454,26 +453,15 @@ function Android({ info, lead }: { info: ReturnType<typeof useGitHub>; lead: boo
 
           <div className="mt-9 flex flex-wrap items-center gap-4">
             <a
-              href={info.apk ?? ANDROID_RELEASES_URL}
-              className="flex items-center gap-2.5 rounded-full bg-primary-bright px-6 py-3 font-semibold text-primary-foreground shadow-lg shadow-primary/40 transition-transform hover:scale-105"
-            >
-              <HugeiconsIcon icon={AndroidIcon} size={20} strokeWidth={2} />
-              Download the APK
-            </a>
-            <a
               href={ANDROID_REPO_URL}
               target="_blank"
               rel="noreferrer"
               className="flex items-center gap-2.5 rounded-full border border-white/15 px-6 py-3 font-medium transition-colors hover:border-white/30 hover:bg-white/5"
             >
               <HugeiconsIcon icon={GithubIcon} size={20} strokeWidth={2} />
-              Source code
+              Upstream Android project
             </a>
           </div>
-          <p className="mt-4 text-sm text-muted-foreground">
-            {info.androidVersion ? `Latest release ${info.androidVersion}` : 'Latest release'} · Android 8.0
-            or newer, updates itself
-          </p>
         </FadeContent>
 
         {!lead && (
@@ -504,7 +492,7 @@ function Download({ info, os }: { info: ReturnType<typeof useGitHub>; os: string
         { label: '.AppImage, any distro', href: info.appimage },
         { label: '.deb, Ubuntu and Debian', href: info.deb },
         { label: '.rpm, Fedora and RHEL', href: info.rpm },
-        { label: 'AUR, Arch Linux', href: AUR_URL },
+        { label: 'Arch Linux package', href: info.arch },
       ],
       note: 'Only the AppImage updates itself. All builds need glibc 2.39 or newer (Ubuntu 24.04+, Debian 13+, Fedora 40+), and the rpm needs mpv-libs installed.',
     },
@@ -536,19 +524,7 @@ function Download({ info, os }: { info: ReturnType<typeof useGitHub>; os: string
         </>
       ),
     },
-    {
-      os: 'Android',
-      icon: AndroidIcon,
-      detected: os === 'android',
-      links: [
-        { label: 'APK, most phones', href: info.apk ?? ANDROID_RELEASES_URL },
-        { label: 'APK, older 32-bit phones', href: info.apk32 ?? ANDROID_RELEASES_URL },
-        { label: 'Universal APK, any device', href: info.apkUniversal ?? ANDROID_RELEASES_URL },
-      ],
-      note: 'Needs Android 8.0 or newer, and the first one fits nearly every phone. Android asks once to allow installs from your browser, then the app updates itself.',
-    },
   ]
-  if (os === 'android') cards.unshift(cards.pop()!)
 
   return (
     <section id="download" className="mx-auto max-w-6xl scroll-mt-20 px-4 py-24 sm:px-6">
@@ -597,14 +573,13 @@ function Download({ info, os }: { info: ReturnType<typeof useGitHub>; os: string
 
       <p className="mt-8 text-center text-sm text-muted-foreground">
         {info.version && <>Desktop <span className="text-foreground">{info.version}</span> · </>}
-        {info.androidVersion && <>Android <span className="text-foreground">{info.androidVersion}</span> · </>}
-        All releases for{' '}
+        Releases for{' '}
         <a href={`${REPO_URL}/releases`} target="_blank" rel="noreferrer" className="underline underline-offset-4 hover:text-foreground">
-          desktop
+          the desktop fork (including release candidates)
         </a>{' '}
         and{' '}
         <a href={`${ANDROID_REPO_URL}/releases`} target="_blank" rel="noreferrer" className="underline underline-offset-4 hover:text-foreground">
-          Android
+          upstream Android
         </a>
       </p>
     </section>
@@ -683,23 +658,23 @@ export default function App() {
   const android = os === 'android'
   const osLabel = android ? 'Android' : os === 'windows' ? 'Windows' : os === 'mac' ? 'macOS' : 'Linux'
   const downloadHref =
-    (android ? info.apk : os === 'windows' ? info.exe : os === 'mac' ? info.dmg : info.appimage) ?? '#download'
+    (android ? null : os === 'windows' ? info.exe : os === 'mac' ? info.dmg : info.appimage) ?? RELEASES_URL
 
   return (
     <>
       <Nav stars={info.stars} />
       <main>
         <Hero
-          version={android ? info.androidVersion : info.version}
+          version={info.version}
           downloadHref={downloadHref}
           osLabel={osLabel}
-          platforms={android ? 'Android 8.0 or newer' : 'Linux, Windows and macOS'}
+          platforms="Linux, Windows and macOS"
           android={android}
         />
-        {android && <Android info={info} lead />}
+        {android && <Android lead />}
         <Features eyebrow={android ? 'On your computer' : 'Why Limusic'} />
         <Screens />
-        {!android && <Android info={info} lead={false} />}
+        {!android && <Android lead={false} />}
         <Download info={info} os={os} />
         <Community />
       </main>
