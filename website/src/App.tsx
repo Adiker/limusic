@@ -571,7 +571,14 @@ function Download({ info, os }: { info: ReturnType<typeof useGitHub>; os: string
         ))}
       </div>
 
-      <p className="mt-8 text-center text-sm text-muted-foreground">
+      <p className="mx-auto mt-8 max-w-2xl text-center text-sm text-muted-foreground">
+        The fork's updater signing key changed. If upgrading from an older installation to a new-key release,
+        back up your data and install the new version manually once.{' '}
+        <a href={`${REPO_URL}/blob/master/docs/UPDATER-TRANSITION.md`} target="_blank" rel="noreferrer" className="underline underline-offset-4 hover:text-foreground">
+          Updater transition guide
+        </a>
+      </p>
+      <p className="mt-4 text-center text-sm text-muted-foreground">
         {info.version && <>Desktop <span className="text-foreground">{info.version}</span> · </>}
         Releases for{' '}
         <a href={`${REPO_URL}/releases`} target="_blank" rel="noreferrer" className="underline underline-offset-4 hover:text-foreground">
