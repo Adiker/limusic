@@ -51,6 +51,10 @@ jobs:
         shell: bash
         run: |
           TAG="${{ inputs.tag }}"
+          if [[ "${{ inputs.dry_run }}" == "true" && "$TAG" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]] || {
             echo "::error::invalid release tag: $TAG"
             exit 1
@@ -83,7 +87,7 @@ jobs:
         run: |
           set -euo pipefail
           version="$(jq -r .version source/src-tauri/tauri.conf.json)"
-          [ "$version" = "${{ steps.rel.outputs.version }}" ] || {
+          [ -z "${{ steps.rel.outputs.version }}" ] || [ "$version" = "${{ steps.rel.outputs.version }}" ] || {
             echo "::error::tauri.conf.json says $version but the tag says ${{ steps.rel.outputs.version }}"
             exit 1
           }
