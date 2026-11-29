@@ -1,25 +1,21 @@
 import { useEffect, useState } from 'react'
 
-const REPO = 'SimoHypers/limusic'
+const REPO = 'Adiker/limusic'
 export const REPO_URL = `https://github.com/${REPO}`
 export const RELEASES_URL = `${REPO_URL}/releases/latest`
 const ANDROID_REPO = 'SimoHypers/limusic-android'
 export const ANDROID_REPO_URL = `https://github.com/${ANDROID_REPO}`
-export const ANDROID_RELEASES_URL = `${ANDROID_REPO_URL}/releases/latest`
 
 export interface RepoInfo {
   version: string | null
   stars: number | null
   deb: string | null
   rpm: string | null
+  arch: string | null
   appimage: string | null
   exe: string | null
   msi: string | null
   dmg: string | null
-  androidVersion: string | null
-  apk: string | null
-  apk32: string | null
-  apkUniversal: string | null
 }
 
 const empty: RepoInfo = {
@@ -27,17 +23,14 @@ const empty: RepoInfo = {
   stars: null,
   deb: null,
   rpm: null,
+  arch: null,
   appimage: null,
   exe: null,
   msi: null,
   dmg: null,
-  androidVersion: null,
-  apk: null,
-  apk32: null,
-  apkUniversal: null,
 }
 
-/* Fetches the latest desktop and Android releases + star count once on mount. Everything degrades to the
+/* Fetches the latest desktop release and star count once on mount. Everything degrades to the
    GitHub releases page if the API is unreachable or rate-limited. */
 export function useGitHub(): RepoInfo {
   const [info, setInfo] = useState<RepoInfo>(empty)
@@ -54,23 +47,11 @@ export function useGitHub(): RepoInfo {
           version: d.tag_name,
           deb: find(d.assets, n => n.endsWith('.deb')),
           rpm: find(d.assets, n => n.endsWith('.rpm')),
+          arch: find(d.assets, n => n.endsWith('.pkg.tar.zst')),
           appimage: find(d.assets, n => n.endsWith('.AppImage')),
           exe: find(d.assets, n => n.endsWith('.exe')),
           msi: find(d.assets, n => n.endsWith('.msi')),
           dmg: find(d.assets, n => n.endsWith('.dmg')),
-        })),
-      )
-      .catch(() => {})
-
-    fetch(`https://api.github.com/repos/${ANDROID_REPO}/releases/latest`)
-      .then(r => (r.ok ? r.json() : Promise.reject()))
-      .then(d =>
-        setInfo(prev => ({
-          ...prev,
-          androidVersion: d.tag_name,
-          apk: find(d.assets, n => n.endsWith('-arm64-v8a.apk')),
-          apk32: find(d.assets, n => n.endsWith('-armeabi-v7a.apk')),
-          apkUniversal: find(d.assets, n => n.endsWith('-universal.apk')),
         })),
       )
       .catch(() => {})
