@@ -6,7 +6,6 @@
 	import { HugeiconsIcon } from '@hugeicons/svelte';
 	import {
 		PlayIcon,
-		ShuffleIcon,
 		PencilEdit02Icon,
 		Delete02Icon,
 		MoreVerticalIcon,
@@ -27,7 +26,8 @@
 		SpotifyIcon,
 		Search01Icon
 	} from '@hugeicons/core-free-icons';
-	import { Button } from '$lib/components/ui/button';
+	import { Button, buttonVariants } from '$lib/components/ui/button';
+	import { cn } from '$lib/utils';
 	import { Switch } from '$lib/components/ui/switch';
 	import * as RadioGroup from '$lib/components/ui/radio-group';
 	import * as AlertDialog from '$lib/components/ui/alert-dialog';
@@ -44,6 +44,8 @@
 	import PlaylistSuggestions from '$lib/components/PlaylistSuggestions.svelte';
 	import ErrorState from '$lib/components/ErrorState.svelte';
 	import NowPlayingPill from '$lib/components/NowPlayingPill.svelte';
+	import ShuffleMark from '$lib/components/ShuffleMark.svelte';
+	import ShuffleMenu from '$lib/components/ShuffleMenu.svelte';
 	import * as api from '$lib/api';
 	import { ON_REPEAT_ID } from '$lib/api';
 	import type { BrowseItem, PlaylistPage, SongItem } from '$lib/api';
@@ -82,6 +84,8 @@
 		openAddManyToPlaylist,
 		openShare,
 		playFrom,
+		shuffleFrom,
+		shuffleModeFor,
 		startRadio,
 		toast,
 		toggleSaved,
@@ -1073,15 +1077,28 @@
 		openAddManyToPlaylist(sortedItems);
 	}
 
+	// What the queue is told it plays from: On Repeat is local, so it has no YouTube id to name.
+	const sourceId = $derived(isOnRepeat ? undefined : id);
+	// The header's shuffle lights while the queue plays this playlist shuffled: the sidebar's #646
+	// rule for "playing from" (not once autoplay has moved past its end), plus the shuffle flag, so
+	// turning shuffle off in the player bar puts it out too.
+	const shuffleMode = $derived(shuffleModeFor(sourceId));
+	const shuffling = $derived(shuffleMode === 'on' || shuffleMode === 'dynamic');
+	// Dynamic shuffle draws on the playlist's YouTube radio: a playlist on this machine has none,
+	// and a mix is all suggestions already (`dynamic_allowed` in state.rs).
+	const dynamicOffered = $derived(!!sourceId && !api.isLocalPlaylist(id) && !api.isMixId(id));
+
 	// Untouched by the sort: the backend shuffles the whole playlist (continuation pages included),
 	// so what order it was handed is irrelevant.
-	function shufflePlay() {
+	function shufflePlay(mode: 'on' | 'dynamic') {
 		if (!pl?.items.length) return;
 		// Real order + shuffle flag — the backend owns shuffling, so the shuffle toggle can
 		// restore the true playlist order and every re-shuffle is fresh. It also mixes each page
 		// it walks into the unplayed tail, so this stays a shuffle of the whole playlist rather
 		// than of the pages that happen to be loaded.
-		playFrom(asItem(), pl.items, null, isOnRepeat ? undefined : id, true, pl.continuation);
+		if (dynamicOffered) shuffleFrom(mode, asItem(), pl.items, sourceId, pl.continuation);
+		// No menu here, so the button keeps meaning "shuffle this from the top", playing or not.
+		else playFrom(asItem(), pl.items, null, sourceId, true, pl.continuation);
 	}
 
 	function openMenu(e: MouseEvent) {
@@ -1318,7 +1335,7 @@
 							{/if}
 						</div>
 					{/if}
-					<div class="mt-4 flex items-center justify-between gap-2">
+					<div class="mt-4 flex flex-wrap items-center justify-between gap-2">
 						<div class="flex items-center gap-2">
 							<Button
 								class="gap-2"
@@ -1328,6 +1345,24 @@
 								<HugeiconsIcon icon={PlayIcon} class="h-4 w-4" />
 								{preparing || resorting ? t('common.sorting') : t('player.play')}
 							</Button>
+							<!-- #416. Not held by a sort like Play: the backend shuffles the real order. The
+							     icons sit edge to edge as one group, set apart from Play by the row's gap.
+							     Opens the Shuffle / Dynamic shuffle menu where dynamic is on offer. -->
+							<ShuffleMenu
+								dynamic={dynamicOffered}
+								active={shuffleMode}
+								onpick={shufflePlay}
+								label={t('player.shuffle_play')}
+								disabled={!pl.items.length}
+								class={cn(
+									buttonVariants({ variant: 'ghost', size: 'icon' }),
+									shuffling
+										? 'bg-primary/15 text-primary hover:bg-primary/25 hover:text-primary dark:hover:bg-primary/25'
+										: 'text-muted-foreground'
+								)}
+							>
+								<ShuffleMark dynamic={shuffleMode === 'dynamic'} class="h-5 w-5" />
+							</ShuffleMenu>
 							<Button
 								variant="outline"
 								size="sm"
@@ -1339,18 +1374,21 @@
 							<Button
 								variant="ghost"
 								size="icon"
+								class="-ml-2 text-muted-foreground"
 								aria-label={t('a11y.playlist_options')}
 								onclick={openMenu}
 							>
-								<HugeiconsIcon icon={MoreVerticalIcon} class="h-5 w-5 text-muted-foreground" />
+								<HugeiconsIcon icon={MoreVerticalIcon} class="h-5 w-5" />
 							</Button>
 							<TrackSelectButton
 								{selection}
 								class="-ml-2 flex h-9 w-9 cursor-pointer items-center justify-center rounded-full transition hover:bg-muted hover:text-foreground"
 							/>
 						</div>
-						<!-- Pushed to the far end of the header, away from the play controls. -->
-						<div class="flex items-center">
+						<!-- Pushed to the far end of the header, away from the play controls. At the narrowest window a
+						     long sort label (another language, "Newest first") would clip it, so the row wraps and
+						     this keeps to the right on its own line. -->
+						<div class="ml-auto flex items-center">
 							<Button
 								variant="ghost"
 								size="sm"
@@ -1554,13 +1592,6 @@
 		style={anchor.style}
 		{@attach fitMenu(anchor)}
 	>
-		<button
-			class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent/10"
-			onclick={() => run(shufflePlay)}
-			disabled={!pl?.items.length}
-		>
-			<HugeiconsIcon icon={ShuffleIcon} class="h-4 w-4" /> {t('player.shuffle_play')}
-		</button>
 		<button
 			class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent/10"
 			onclick={() => run(() => queue(true))}
