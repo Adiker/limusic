@@ -12,7 +12,10 @@ never overwritten. The workflow opens an issue when a newer release requires man
 merge has conflicts. Resolve the conflict on a branch from the latest default branch, merge the
 exact upstream tag, run the checks and open a PR named `codex/sync-upstream-<version>`. When a
 newer tag arrives while the automation branch has not been manually modified, it updates the same
-PR with a force-with-lease push.
+PR with a force-with-lease push. It can also reuse the branch from a closed bot PR when
+the remote head matches the recorded merge exactly and that release's upstream commit is already
+included in the current default branch. The push uses the same lease; unrecognized or modified
+branches still require manual recovery.
 
 GitHub settings must allow Actions to create pull requests. Issues must be enabled for conflict
 reports. If upstream changes `.github/workflows/`, GitHub can reject a push made with `GITHUB_TOKEN`.

@@ -187,5 +187,77 @@ class FlowTests(unittest.TestCase):
         self.assertFalse(any(c[0] == 'push' for c in calls))
 
 
+    def test_only_safe_superseded_bot_heads_are_reusable(self):
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import sync
+        old, old_base, old_upstream, current = (c * 40 for c in 'abcd')
+
+        def result(stdout='', returncode=0):
+            return SimpleNamespace(stdout=stdout, stderr='', returncode=returncode)
+
+        repo = 'owner/fork'
+        for case in ('safe', 'unrelated', 'modified', 'human', 'raced', 'missing_ancestry',
+                     'different_parents', 'conflict'):
+            with self.subTest(case=case):
+                calls = []
+                meta = {'head': old, 'base': old_base, 'upstream': old_upstream}
+                pr = {
+                    'user': {'login': 'some-user' if case == 'human' else 'github-actions[bot]'},
+                    'head': {'ref': sync.BRANCH, 'sha': current if case == 'modified' else old,
+                             'repo': {'full_name': 'another/fork' if case == 'unrelated' else repo}},
+                    'body': '<!-- upstream-sync ' + json.dumps(meta) + ' -->'
+                }
+
+                def fake_gh(*args):
+                    calls.append(('gh', *args))
+                    if args[:2] == ('api', '--paginate'):
+                        return '[[{"tag_name":"v1.5.0-rc.4","html_url":"https://example.test/rc4"}]]'
+                    if args[:2] == ('pr', 'list'):
+                        return '[]'
+                    if args[:2] == ('api', '--method'):
+                        self.assertIn('head=owner:' + sync.BRANCH, args)
+                        return json.dumps([pr])
+                    if args[:2] == ('pr', 'create'):
+                        return ''
+                    raise AssertionError(args)
+
+                def fake_git(*args, **kwargs):
+                    calls.append(('git', *args))
+                    if args[:2] == ('rev-parse', 'origin/master'):
+                        return result(current)
+                    if args[:2] == ('rev-parse', 'FETCH_HEAD^{commit}'):
+                        return result('e' * 40)
+                    if args[:2] == ('rev-parse', 'FETCH_HEAD'):
+                        return result(current if case == 'raced' else old)
+                    if args[:2] == ('show', '-s'):
+                        return result(f'{old_base} {current if case == "different_parents" else old_upstream}')
+                    if args[0] == 'show':
+                        return result('{"version":"1.5.0-rc.3"}')
+                    if args[0] == 'ls-remote':
+                        return result(f'{old}\trefs/heads/{sync.BRANCH}\n')
+                    if args[:2] == ('merge-base', '--is-ancestor'):
+                        return result(returncode=0 if args[2] == old_upstream and case != 'missing_ancestry' else 1)
+                    if args[:2] == ('merge', '--no-ff'):
+                        return result(returncode=1 if case == 'conflict' else 0)
+                    if args[:2] == ('rev-parse', 'HEAD'):
+                        return result('f' * 40)
+                    return result()
+
+                with patch.object(sync, 'gh', side_effect=fake_gh), patch.object(sync, 'git', side_effect=fake_git), patch.object(sync, 'notice'):
+                    if case == 'safe':
+                        sync.main()
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, 'merge failed' if case == 'conflict' else 'refusing to overwrite'):
+                            sync.main()
+                pushes = [c for c in calls if c[:2] == ('git', 'push')]
+                if case == 'safe':
+                    self.assertEqual(len(pushes), 1)
+                    self.assertIn(f'--force-with-lease=refs/heads/{sync.BRANCH}:{old}', pushes[0])
+                else:
+                    self.assertFalse(pushes)
+
+
 if __name__ == '__main__':
     unittest.main()
