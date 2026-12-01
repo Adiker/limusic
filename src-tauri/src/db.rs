@@ -137,6 +137,9 @@ pub struct CachedStream {
     /// and a failure toast can name it. `ping_client` is not a substitute: the orchestrator prefers
     /// the *main* client's tracking block even when a fallback won the stream.
     pub client: Option<String>,
+    /// `videoDetails.author`, cached for the same reason as the verdicts: it repairs a queue row
+    /// that arrived with no artist, and a replay inside the cache window left it blank (#779).
+    pub artists: Option<String>,
 }
 
 impl Db {
@@ -384,6 +387,8 @@ impl Db {
         let _ = conn.execute("ALTER TABLE stream_url_cache ADD COLUMN is_episode INTEGER", []);
         // Watch-time URL (#764). No wipe: a NULL means that one play reports no watch time.
         let _ = conn.execute("ALTER TABLE stream_url_cache ADD COLUMN watchtime_url TEXT", []);
+        // The track's artist (#779). No wipe: a NULL leaves the queue row's artist as it was.
+        let _ = conn.execute("ALTER TABLE stream_url_cache ADD COLUMN artists TEXT", []);
         // Sweep dead stream URLs here as well as on write. `put_stream` only runs on a cache miss,
         // so a session spent replaying cached tracks never triggers one, and the backlog that
         // built up before anything pruned at all (1803 rows, 1772 of them expired, on a real
@@ -1047,7 +1052,7 @@ impl Db {
     pub fn get_stream(&self, video_id: &str, now: i64) -> Option<CachedStream> {
         let conn = self.0.lock().unwrap();
         conn.query_row(
-            "SELECT url, itag, expires_at, loudness_db, is_video, ping_url, ping_client, client, is_episode, watchtime_url FROM stream_url_cache WHERE video_id = ?1 AND expires_at > ?2",
+            "SELECT url, itag, expires_at, loudness_db, is_video, ping_url, ping_client, client, is_episode, watchtime_url, artists FROM stream_url_cache WHERE video_id = ?1 AND expires_at > ?2",
             rusqlite::params![video_id, now],
             |r| {
                 Ok(CachedStream {
@@ -1061,6 +1066,7 @@ impl Db {
                     client: r.get(7)?,
                     is_episode: r.get(8)?,
                     watchtime_url: r.get(9)?,
+                    artists: r.get(10)?,
                 })
             },
         )
@@ -1091,8 +1097,8 @@ impl Db {
     pub fn put_stream(&self, video_id: &str, row: &CachedStream, now: i64) {
         let conn = self.0.lock().unwrap();
         let _ = conn.execute(
-            "INSERT INTO stream_url_cache(video_id, url, itag, expires_at, loudness_db, is_video, ping_url, ping_client, client, is_episode, watchtime_url) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-             ON CONFLICT(video_id) DO UPDATE SET url = excluded.url, itag = excluded.itag, expires_at = excluded.expires_at, loudness_db = excluded.loudness_db, is_video = excluded.is_video, ping_url = excluded.ping_url, ping_client = excluded.ping_client, client = excluded.client, is_episode = excluded.is_episode, watchtime_url = excluded.watchtime_url",
+            "INSERT INTO stream_url_cache(video_id, url, itag, expires_at, loudness_db, is_video, ping_url, ping_client, client, is_episode, watchtime_url, artists) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(video_id) DO UPDATE SET url = excluded.url, itag = excluded.itag, expires_at = excluded.expires_at, loudness_db = excluded.loudness_db, is_video = excluded.is_video, ping_url = excluded.ping_url, ping_client = excluded.ping_client, client = excluded.client, is_episode = excluded.is_episode, watchtime_url = excluded.watchtime_url, artists = excluded.artists",
             rusqlite::params![
                 video_id,
                 row.url,
@@ -1104,7 +1110,8 @@ impl Db {
                 row.ping_client,
                 row.client,
                 row.is_episode,
-                row.watchtime_url
+                row.watchtime_url,
+                row.artists
             ],
         );
         let _ = conn.execute("DELETE FROM stream_url_cache WHERE expires_at <= ?1", [now]);
@@ -1361,6 +1368,38 @@ impl Db {
                     |r| r.get(0),
                 )
                 .unwrap_or(0),
+        }
+    }
+
+    /// Every song heard off the album `album_id`, as the `SongItem` JSON it was last played as. All
+    /// that is left of an album YouTube took down is what we kept of it (#797).
+    pub fn album_listens(&self, album_id: &str) -> Vec<String> {
+        all(
+            &self.0.lock().unwrap(),
+            "SELECT song_json FROM listen_songs WHERE json_extract(song_json, '$.album_id') = ?1",
+            [album_id],
+            |r| r.get(0),
+        )
+    }
+
+    /// Move every play of one song onto another, as `(from, to, to_json)` (#797): a re-released
+    /// album has new videoIds, and the old ones still play. `to_json` is only kept when `to` has
+    /// never been played here, because a play of it holds newer metadata than that. One
+    /// transaction, so the history is never left half moved.
+    pub fn move_listens(&self, moves: &[(String, String, String)]) {
+        let mut conn = self.0.lock().unwrap();
+        let Ok(tx) = conn.transaction() else { return };
+        let moved = moves.iter().try_for_each(|(from, to, json)| {
+            tx.execute("UPDATE listens SET video_id = ?2 WHERE video_id = ?1", [from, to])?;
+            tx.execute(
+                "INSERT OR IGNORE INTO listen_songs(video_id, song_json) VALUES(?1, ?2)",
+                [to, json],
+            )?;
+            tx.execute("DELETE FROM listen_songs WHERE video_id = ?1", [from]).map(drop)
+        });
+        // A failure drops `tx`, which rolls the whole move back.
+        if moved.is_ok() {
+            let _ = tx.commit();
         }
     }
 
@@ -1974,6 +2013,40 @@ mod tests {
         assert_eq!(last, vec![("a".into(), 1_100), ("b".into(), 1_060), ("c".into(), 2_000)]);
     }
 
+    /// #797: a re-released album's plays move to the new ids, whole, and nothing else moves.
+    #[test]
+    fn listens_move_to_a_re_released_album() {
+        let d = db();
+        let song = |id: &str, album: &str| format!(r#"{{"video_id":"{id}","album_id":"{album}"}}"#);
+        d.record_listen("old1", &song("old1", "MPREb_old"), 100, 30);
+        d.record_listen("old1", &song("old1", "MPREb_old"), 200, 40);
+        d.record_listen("old2", &song("old2", "MPREb_old"), 300, 50);
+        d.record_listen("new2", &song("new2", "MPREb_new"), 400, 60);
+        d.record_listen("other", &song("other", "MPREb_x"), 500, 70);
+
+        let mut heard = d.album_listens("MPREb_old");
+        heard.sort();
+        assert_eq!(heard, vec![song("old1", "MPREb_old"), song("old2", "MPREb_old")]);
+
+        d.move_listens(&[
+            ("old1".into(), "new1".into(), song("new1", "MPREb_new")),
+            ("old2".into(), "new2".into(), song("new2-fresh", "MPREb_new")),
+        ]);
+        let mut counts = d.play_counts(0);
+        counts.sort();
+        assert_eq!(counts, vec![("new1".into(), 2), ("new2".into(), 2), ("other".into(), 1)]);
+        assert!(d.album_listens("MPREb_old").is_empty(), "the old songs are gone");
+        let mut heard = d.album_listens("MPREb_new");
+        heard.sort();
+        assert_eq!(
+            heard,
+            vec![song("new1", "MPREb_new"), song("new2", "MPREb_new")],
+            "new1 takes the given song; new2 keeps the one it was last played as"
+        );
+        let secs: i64 = d.listened_songs(0, 1_000).iter().map(|s| s.2).sum();
+        assert_eq!(secs, 250, "time heard moves with the plays");
+    }
+
     #[test]
     fn playlist_index_replaces_patches_and_prunes() {
         let d = db();
@@ -2187,6 +2260,7 @@ mod tests {
             ping_client: None,
             watchtime_url: None,
             client: None,
+            artists: None,
         }
     }
 
@@ -2872,6 +2946,7 @@ mod tests {
             ping_client: Some("WEB_REMIX".into()),
             watchtime_url: Some("https://s.youtube.com/api/stats/watchtime".into()),
             client: Some("VISIONOS".into()),
+            artists: Some("Oricade".into()),
         };
         d.put_stream("fresh", &fresh, now);
         let got = d.get_stream("fresh", now).unwrap_or_else(|| {
@@ -2883,6 +2958,7 @@ mod tests {
             "{tag}"
         );
         assert_eq!(got.ping_client.as_deref(), Some("WEB_REMIX"), "{tag}");
+        assert_eq!(got.artists.as_deref(), Some("Oricade"), "{tag}: #779");
         assert!(got.watchtime_url.is_some(), "{tag}");
         assert_eq!(got.is_episode, Some(true), "{tag}");
         // Every one of these releases predates `client`, so the pre-column row has to be gone:

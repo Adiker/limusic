@@ -1560,6 +1560,12 @@ pub async fn get_playlist(
     let mut page = state.it.playlist(client, &id, sort).await.map_err(|e| e.to_string())?;
     // Alongside YouTube's own thumbnail, not over it: the dialog offers to drop the custom one.
     page.cover = custom_cover(&state, &id);
+    // YouTube's header only calls a playlist collaborative once someone has joined it, so one
+    // opened from here reads closed until then. Read only: a private playlist can't take collaborators, so the
+    // mark doesn't count there, and only the commands that change it ever write it.
+    if !page.collaborative && page.privacy.as_deref() != Some("PRIVATE") {
+        page.collaborative = state.db.get_setting(&collab_key(&id)).is_some();
+    }
     Ok(page)
 }
 
@@ -1702,6 +1708,13 @@ pub async fn get_album(state: St<'_>, id: String) -> Result<AlbumPage, String> {
     }
     let client = metadata_client(&state)?;
     let mut page = state.it.album(client, &id).await.map_err(|e| e.to_string())?;
+    // No header and no tracks: YouTube took the album down, which it does when it re-releases one
+    // under a new id (#797). The old tracks still play and still link here.
+    if page.title.is_none() && page.items.is_empty() {
+        if let Some(moved) = relocate_album(&state, client, &id).await {
+            page = moved;
+        }
+    }
     // `album()` hands back the album audio for rows YouTube linked to a music video. With music
     // videos on, those rows play the video, as on YouTube Music, with the song a switch away (#442),
     // unless `videos_first` is off: some videos carry intros and extra scenes the song doesn't (#464).
@@ -1710,6 +1723,87 @@ pub async fn get_album(state: St<'_>, id: String) -> Result<AlbumPage, String> {
         crate::state::prefer_version(item, video);
     }
     Ok(page)
+}
+
+/// Where a taken-down album went, as `settings` remembers it: old browseId → new.
+const ALBUM_MOVED_PREFIX: &str = "album_moved:";
+
+/// The release that replaced album `id`, which YouTube took down (#797). Nothing about the album is
+/// left on YouTube, so the songs heard off it name it: a search for its title and artist finds the
+/// re-release. Their plays move onto its tracks, or the stats would count every song twice and the
+/// album twice, the old half stuck on a page that opens empty. The answer is kept for a playlist
+/// row that still links the old id once its plays are gone. `None` when nothing was heard off it
+/// or no release matches: the empty page stays.
+async fn relocate_album(
+    state: &AppState,
+    client: &innertube::YouTubeClient,
+    id: &str,
+) -> Option<AlbumPage> {
+    let heard: Vec<SongItem> =
+        state.db.album_listens(id).iter().filter_map(|j| serde_json::from_str(j).ok()).collect();
+    let key = format!("{ALBUM_MOVED_PREFIX}{id}");
+    let to = match state.db.get_setting(&key) {
+        Some(to) => to,
+        None => {
+            let first = heard.first()?;
+            let q = format!("{} {}", first.album.as_deref()?, first.artists);
+            let cards = state.it.search_cards(client, q.trim(), "albums").await.ok()?;
+            replacement(id, &heard, &cards)?.id.clone()
+        }
+    };
+    let mut page = state.it.album(client, &to).await.ok().filter(|p| !p.items.is_empty())?;
+    tracing::info!(from = id, to = %to, "album taken down; opening its re-release");
+    state.db.set_setting(&key, &to);
+    state.db.move_listens(&pair_tracks(&heard, &page.items));
+    page.moved_to = Some(to);
+    Some(page)
+}
+
+/// The search card that is `heard`'s album re-released: the same title, credited to an artist those
+/// songs credit, and explicit if they were, since a clean version has the same title and tracks.
+fn replacement<'a>(
+    id: &str,
+    heard: &[SongItem],
+    cards: &'a [BrowseItem],
+) -> Option<&'a BrowseItem> {
+    use crate::import::norm;
+    let title = norm(heard.first()?.album.as_deref()?);
+    let ids: Vec<&str> = heard.iter().filter_map(|s| s.artist_id.as_deref()).collect();
+    let names: Vec<String> = heard
+        .iter()
+        .filter_map(|s| s.artists.split([',', '&']).next().map(norm))
+        .filter(|n| !n.is_empty())
+        .collect();
+    let by = |c: &BrowseItem| {
+        let line = format!(" {} ", norm(c.subtitle.as_deref().unwrap_or_default()));
+        c.artist_runs.iter().any(|r| r.id.as_deref().is_some_and(|i| ids.contains(&i)))
+            || names.iter().any(|n| line.contains(&format!(" {n} ")))
+    };
+    let same: Vec<&BrowseItem> =
+        cards.iter().filter(|c| c.id != id && norm(&c.title) == title && by(c)).collect();
+    let explicit = heard.iter().any(|s| s.explicit);
+    same.iter().find(|c| c.explicit == explicit).or(same.first()).copied()
+}
+
+/// The plays to move, as [`Db::move_listens`] takes them: each song heard off the old album onto the
+/// new album's track of the same title, each track taken once. A music video is left alone (it isn't
+/// part of a release, so it keeps its id), and so is a song the re-release dropped.
+///
+/// [`Db::move_listens`]: crate::db::Db::move_listens
+fn pair_tracks(heard: &[SongItem], tracks: &[SongItem]) -> Vec<(String, String, String)> {
+    use crate::import::norm;
+    let mut free: Vec<&SongItem> = tracks.iter().collect();
+    heard
+        .iter()
+        .filter(|s| !s.is_video)
+        .filter_map(|s| {
+            let t = free.remove(free.iter().position(|t| norm(&t.title) == norm(&s.title))?);
+            if t.video_id == s.video_id {
+                return None;
+            }
+            Some((s.video_id.clone(), t.video_id.clone(), serde_json::to_string(t).ok()?))
+        })
+        .collect()
 }
 
 /// An artist page. `id` is the channel browseId (`UC…`).
@@ -1907,6 +2001,12 @@ pub(crate) const PLAYLIST_INDEX_READONLY: &str = "playlist_index_readonly";
 /// What `add_to_playlist` rejects with when YouTube refuses the add because the playlist belongs
 /// to someone else. A code, not a sentence: the UI words it in the user's language.
 const NOT_EDITABLE: &str = "not_editable";
+/// What the collaboration commands reject with, codes like [`NOT_EDITABLE`]: YouTube wouldn't
+/// open the playlist; it wouldn't and the playlist is left unlisted (the trip back to private
+/// failed too); the invite link no longer works.
+const COLLAB_REFUSED: &str = "collab_refused";
+const COLLAB_LEFT_UNLISTED: &str = "collab_left_unlisted";
+const INVITE_INVALID: &str = "invite_invalid";
 /// How long the membership index is trusted before a re-crawl. Adds and removes made in this app
 /// patch it as they happen, so this window only ever covers edits made somewhere else.
 const PLAYLIST_INDEX_TTL_SECS: i64 = 6 * 3600;
@@ -2133,17 +2233,120 @@ pub async fn create_playlist(
     state.it.create_playlist(client, &title).await.map_err(|e| e.to_string())
 }
 
+/// Open a playlist you own to collaborators, or close it again. Opening answers a fresh invite
+/// link; closing answers `None`.
+///
+/// `make_unlisted`: the playlist is private, which takes no collaborators, so it goes unlisted
+/// first, and back to private if collaboration still doesn't open.
+#[tauri::command]
+pub async fn set_playlist_collaboration(
+    state: St<'_>,
+    playlist_id: String,
+    enabled: bool,
+    make_unlisted: Option<bool>,
+) -> Result<Option<String>, String> {
+    let client = editable_playlist(&state, &playlist_id)?;
+    if !enabled {
+        state
+            .it
+            .playlist_disable_collaboration(client, &playlist_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        state.db.delete_setting(&collab_key(&playlist_id));
+        return Ok(None);
+    }
+    let unlisted = make_unlisted.unwrap_or(false);
+    if unlisted {
+        state
+            .it
+            .playlist_edit_details(client, &playlist_id, None, None, Some("UNLISTED"))
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    match state.it.playlist_enable_collaboration(client, &playlist_id, unlisted).await {
+        Ok(link) => {
+            state.db.set_setting(&collab_key(&playlist_id), "1");
+            Ok(Some(link))
+        }
+        Err(e) => {
+            if unlisted {
+                let private = Some("PRIVATE");
+                if let Err(err) =
+                    state.it.playlist_edit_details(client, &playlist_id, None, None, private).await
+                {
+                    tracing::warn!(error = %err, "playlist left unlisted after collaboration failed");
+                    return Err(COLLAB_LEFT_UNLISTED.to_owned());
+                }
+            }
+            Err(match e {
+                innertube::Error::CollaborationRefused => COLLAB_REFUSED.to_owned(),
+                e => e.to_string(),
+            })
+        }
+    }
+}
+
+/// Another invite link for a playlist already open to collaborators. Never closes it, so a reply
+/// without a link leaves everyone who joined where they are.
+#[tauri::command]
+pub async fn playlist_invite_link(state: St<'_>, playlist_id: String) -> Result<String, String> {
+    let client = editable_playlist(&state, &playlist_id)?;
+    state.it.playlist_invite_link(client, &playlist_id).await.map_err(|e| match e {
+        innertube::Error::CollaborationRefused => COLLAB_REFUSED.to_owned(),
+        e => e.to_string(),
+    })
+}
+
+/// Join a collaborative playlist with the `jct` token from its invite link. `false`: YouTube
+/// refused it in the way it refuses a collaborator already in (see
+/// `InnerTube::playlist_join_collaboration`), which the UI checks against the library.
+#[tauri::command]
+pub async fn join_playlist_collaboration(
+    state: St<'_>,
+    playlist_id: String,
+    token: String,
+) -> Result<bool, String> {
+    let client = editable_playlist(&state, &playlist_id)?;
+    let joined = match state.it.playlist_join_collaboration(client, &playlist_id, &token).await {
+        Ok(joined) => joined,
+        Err(innertube::Error::InviteInvalid) => return Err(INVITE_INVALID.to_owned()),
+        Err(e) => return Err(e.to_string()),
+    };
+    if !joined {
+        return Ok(false);
+    }
+    // Saved before as someone else's, the last crawl filed it as one the picker leaves out (#651).
+    // It takes songs from this account now, so take it off that list rather than wait on a crawl.
+    let bare = playlist_id.strip_prefix("VL").unwrap_or(&playlist_id);
+    let readonly: Option<Vec<String>> = state
+        .db
+        .get_setting(PLAYLIST_INDEX_READONLY)
+        .and_then(|raw| serde_json::from_str(&raw).ok());
+    if let Some(mut readonly) = readonly {
+        let before = readonly.len();
+        readonly.retain(|id| id.strip_prefix("VL").unwrap_or(id) != bare);
+        if readonly.len() != before {
+            state.db.set_setting(
+                PLAYLIST_INDEX_READONLY,
+                &serde_json::to_string(&readonly).unwrap_or_default(),
+            );
+        }
+    }
+    Ok(true)
+}
+
 /// Edit a playlist you own, from the "Edit playlist" dialog: name, description, visibility.
 ///
 /// Each field is `None` when the user left it alone, and only what changed is sent: an edit of
-/// the name must not blank a description we failed to read back off the page.
+/// the name must not blank a description we failed to read back off the page. `privacy` is
+/// YouTube's own word: `PUBLIC`, `UNLISTED` or `PRIVATE`.
 #[tauri::command]
 pub async fn edit_playlist_details(
     state: St<'_>,
     playlist_id: String,
     name: Option<String>,
     description: Option<String>,
-    public: Option<bool>,
+    privacy: Option<String>,
 ) -> Result<(), String> {
     // Nobody else can see a playlist on this machine, so there is no visibility to set.
     if is_local_playlist(&playlist_id) {
@@ -2157,9 +2360,10 @@ pub async fn edit_playlist_details(
             .edit_local_playlist(key, name, description.as_deref(), crate::db::now_secs())
             .map_err(db_err);
     }
+    if privacy.as_deref().is_some_and(|p| !matches!(p, "PUBLIC" | "UNLISTED" | "PRIVATE")) {
+        return Err(format!("Unknown playlist privacy {privacy:?}."));
+    }
     let client = editable_playlist(&state, &playlist_id)?;
-    // The switch is two-state; YouTube's third value (UNLISTED) is only ever left as it was.
-    let privacy = public.map(|p| if p { "PUBLIC" } else { "PRIVATE" });
     state
         .it
         .playlist_edit_details(
@@ -2167,10 +2371,15 @@ pub async fn edit_playlist_details(
             &playlist_id,
             name.as_deref(),
             description.as_deref(),
-            privacy,
+            privacy.as_deref(),
         )
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    // A private playlist takes no collaborators.
+    if privacy.as_deref() == Some("PRIVATE") {
+        state.db.delete_setting(&collab_key(&playlist_id));
+    }
+    Ok(())
 }
 
 /// Custom playlist artwork, in both places it lives.
@@ -2345,6 +2554,11 @@ fn cover_key(playlist_id: &str) -> String {
     format!("playlist_cover:{}", playlist_id.strip_prefix("VL").unwrap_or(playlist_id))
 }
 
+/// Set while a playlist was opened to collaborators from here. See `get_playlist`.
+fn collab_key(playlist_id: &str) -> String {
+    format!("playlist_collab:{}", playlist_id.strip_prefix("VL").unwrap_or(playlist_id))
+}
+
 /// Set once a cover of ours has actually landed on the account, so a removal knows whether there
 /// is anything up there to warn about failing to clear.
 fn synced_key(playlist_id: &str) -> String {
@@ -2373,6 +2587,7 @@ pub async fn delete_playlist(state: St<'_>, playlist_id: String) -> Result<(), S
     let client = editable_playlist(&state, &playlist_id)?;
     state.it.delete_playlist(client, &playlist_id).await.map_err(|e| e.to_string())?;
     state.db.forget_playlist(&playlist_id);
+    state.db.delete_setting(&collab_key(&playlist_id));
     crate::import::forget_source(&state, &playlist_id);
     Ok(())
 }
@@ -2773,6 +2988,14 @@ pub async fn lt_set_auto_admit(state: St<'_>, on: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Host: let guests play, pause, skip, seek and edit the queue (#603). Persisted like auto-admit.
+#[tauri::command]
+pub async fn lt_set_allow_guests(state: St<'_>, on: bool) -> Result<(), String> {
+    state.db.set_setting("lt_guest_control", if on { "1" } else { "0" });
+    state.lt.set_allow_guests(on).await;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn lt_create_room(state: St<'_>, username: String) -> Result<(), String> {
     state.lt.create_room(username).await;
@@ -3071,7 +3294,7 @@ pub async fn limusic_live_lyrics(video_id: String) -> Option<crate::lyrics::Lyri
 }
 
 /// `verdict` is `approve` or `reject`. Resolves with the service's status for the revision.
-/// `lines` with an approval is the reviewer's fix (Fix before approving).
+/// `lines` with an approval is the reviewer's fix (Fix before approving), and `singers` its names.
 #[tauri::command]
 pub async fn limusic_review(
     state: St<'_>,
@@ -3080,9 +3303,10 @@ pub async fn limusic_review(
     verdict: String,
     reason: Option<String>,
     lines: Option<Vec<crate::lyrics::LyricLine>>,
+    singers: Option<std::collections::BTreeMap<String, String>>,
 ) -> Result<String, String> {
-    crate::limusic::review_verdict(state.inner(), revision, &video_id, &verdict, reason, lines)
-        .await
+    let s = state.inner();
+    crate::limusic::review_verdict(s, revision, &video_id, &verdict, reason, lines, singers).await
 }
 
 /// Why a reviewer rejected my latest version of the song, for the editor. `None` when there is
@@ -3917,5 +4141,94 @@ mod tests {
             SongItem { video_id: "abc".into(), title: "Grace".into(), ..Default::default() }
         );
         assert_eq!(row.title, played.title, "the song itself survives");
+    }
+
+    fn heard(id: &str, title: &str) -> SongItem {
+        SongItem {
+            video_id: id.into(),
+            title: title.into(),
+            artists: "underscores".into(),
+            artist_id: Some("UCunderscores".into()),
+            album: Some("fishmonger".into()),
+            album_id: Some("MPREb_old".into()),
+            explicit: true,
+            ..Default::default()
+        }
+    }
+
+    fn album_card(
+        id: &str,
+        title: &str,
+        by: &str,
+        by_id: Option<&str>,
+        explicit: bool,
+    ) -> BrowseItem {
+        BrowseItem {
+            kind: "album",
+            id: id.into(),
+            title: title.into(),
+            subtitle: Some(format!("Album • {by} • 2021")),
+            thumbnail: None,
+            duration: None,
+            album_id: None,
+            artist_runs: vec![innertube::models::metadata::ArtistRun {
+                text: by.into(),
+                id: by_id.map(Into::into),
+            }],
+            play_count: None,
+            is_video: false,
+            is_upload: false,
+            explicit,
+        }
+    }
+
+    /// #797: the re-release has the album's title and artist, and is as explicit as it was.
+    #[test]
+    fn a_taken_down_album_is_found_by_its_title_and_artist() {
+        let songs = [heard("a", "The fish song")];
+        let pick =
+            |cards: &[BrowseItem]| replacement("MPREb_old", &songs, cards).map(|c| c.id.clone());
+        let cards = [
+            album_card("MPREb_old", "fishmonger", "underscores", Some("UCunderscores"), true),
+            album_card(
+                "MPREb_bsides",
+                "fishmonger (b-sides and demos)",
+                "underscoresfan79",
+                None,
+                false,
+            ),
+            album_card("MPREb_clean", "Fishmonger", "underscores", Some("UCunderscores"), false),
+            album_card("MPREb_new", "fishmonger", "underscores", None, true),
+        ];
+        assert_eq!(pick(&cards).as_deref(), Some("MPREb_new"), "explicit, matched by name");
+        assert_eq!(pick(&cards[..3]).as_deref(), Some("MPREb_clean"), "clean when that's all");
+        assert_eq!(pick(&cards[..2]), None, "not itself, nor another title");
+        let tribute = [album_card("MPREb_t", "fishmonger", "Someone Else", Some("UCx"), true)];
+        assert_eq!(pick(&tribute), None, "another artist's album of the same name");
+    }
+
+    #[test]
+    fn plays_move_onto_the_track_of_the_same_title_once() {
+        let new = |id: &str, title: &str| SongItem {
+            album_id: Some("MPREb_new".into()),
+            ..heard(id, title)
+        };
+        let tracks = [new("n1", "The fish song"), new("n2", "70%"), new("same", "Bozo bozo bozo")];
+        let mv = SongItem { is_video: true, ..heard("mv", "The fish song") };
+        let moves = pair_tracks(
+            &[
+                mv,
+                heard("o1", "the FISH song"),
+                heard("o2", "70%"),
+                heard("o3", "70%"),
+                heard("same", "Bozo bozo bozo"),
+                heard("o4", "Dropped from the re-release"),
+            ],
+            &tracks,
+        );
+        let ids: Vec<_> = moves.iter().map(|(a, b, _)| (a.as_str(), b.as_str())).collect();
+        assert_eq!(ids, [("o1", "n1"), ("o2", "n2")]);
+        let json: SongItem = serde_json::from_str(&moves[0].2).unwrap();
+        assert_eq!(json, tracks[0], "the new track is what the history shows from now on");
     }
 }
