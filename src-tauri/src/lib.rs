@@ -16,6 +16,9 @@ mod http;
 mod import;
 #[cfg(target_os = "linux")]
 mod inhibit;
+#[cfg(windows)]
+#[path = "inhibit_windows.rs"]
+mod inhibit;
 mod karaoke;
 mod karaoke_model;
 mod karaoke_runtime;
@@ -702,6 +705,26 @@ fn should_start_minimized(db: &Db) -> bool {
         && tray::available()
 }
 
+/// Whether the login entry is gone although nobody turned it off (#789). Running a new setup.exe
+/// over an installed copy first runs the old uninstaller (the setup's default, "Uninstall before
+/// installing"), and that deletes our `Run` value but keeps the app data, so the switch still reads
+/// on. The in-app update passes `/UPDATE`, which skips the uninstaller. A Task Manager disable
+/// keeps the `Run` value and marks the name in `StartupApproved\Run` instead, and that mark
+/// survives the uninstaller, so a disabled entry is never counted as lost. The disabled test is
+/// the one `auto-launch` uses for `is_enabled`: the last eight bytes are not all zero.
+#[cfg(windows)]
+fn autostart_entry_lost(name: &str) -> bool {
+    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let value = |key: &str| hkcu.open_subkey(key).and_then(|k| k.get_raw_value(name)).ok();
+    if value(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run").is_some() {
+        return false;
+    }
+    let disabled = value(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run")
+        .is_some_and(|v| v.bytes.len() >= 8 && v.bytes.iter().rev().take(8).any(|b| *b != 0));
+    !disabled
+}
+
 /// Tauri entry point. Applies the platform boot fixes (open-fd limit, NVIDIA/WebKit env), restores
 /// the persisted session, wires every command and plugin, and runs the event loop. context/01
 /// §startup.
@@ -1131,8 +1154,13 @@ pub fn run() {
             // URL does not live here so that nothing ever has to hand it to the UI.
             let lt_url = db.get_setting("lt_server_url").unwrap_or_default();
             let lt_auto_admit = db.get_setting("lt_auto_admit").as_deref() == Some("1");
-            let (lt, lt_sync_rx) =
-                listentogether::LtSession::new(handle.clone(), lt_url, lt_auto_admit);
+            let lt_allow_guests = db.get_setting("lt_guest_control").as_deref() == Some("1");
+            let (lt, lt_sync_rx) = listentogether::LtSession::new(
+                handle.clone(),
+                lt_url,
+                lt_auto_admit,
+                lt_allow_guests,
+            );
             let downloads = DownloadManager::new(db.clone(), handle.clone(), orchestrator.clone());
             // Device link: opens a socket only once the user has linked a device.
             let (link, link_rx) = devicelink::LinkSession::new(handle.clone(), db.clone());
@@ -1181,11 +1209,20 @@ pub fn run() {
             // window, "Could not connect to localhost". An AppImage moved after enabling leaves it
             // pointing at nothing. So an installed build repoints an existing entry at itself.
             // Only an existing one: `is_enabled` is false after a Task Manager disable on Windows,
-            // and that choice is the user's.
+            // and that choice is the user's. The one exception is an entry the installer deleted
+            // while the switch stayed on (`autostart_entry_lost`).
             if !tauri::is_dev() {
                 use tauri_plugin_autostart::ManagerExt;
                 let al = app.autolaunch();
-                if al.is_enabled().unwrap_or(false) {
+                #[cfg(windows)]
+                let lost = app_state.db.get_setting("autostart").as_deref() == Some("true")
+                    && autostart_entry_lost(&app.package_info().name);
+                #[cfg(not(windows))]
+                let lost = false;
+                if lost {
+                    tracing::info!("autostart is on but its login entry was gone, registering it again");
+                }
+                if lost || al.is_enabled().unwrap_or(false) {
                     if let Err(e) = al.enable() {
                         tracing::warn!(error = %e, "could not repoint the autostart entry");
                     }
@@ -1562,6 +1599,9 @@ pub fn run() {
             commands::move_in_playlist,
             commands::create_playlist,
             commands::edit_playlist_details,
+            commands::set_playlist_collaboration,
+            commands::playlist_invite_link,
+            commands::join_playlist_collaboration,
             commands::set_playlist_cover,
             commands::set_playlist_sort,
             commands::delete_playlist,
@@ -1581,6 +1621,7 @@ pub fn run() {
             commands::lt_get_state,
             commands::lt_set_server_url,
             commands::lt_set_auto_admit,
+            commands::lt_set_allow_guests,
             commands::lt_create_room,
             commands::lt_join_room,
             commands::lt_leave,
