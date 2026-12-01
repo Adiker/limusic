@@ -63,6 +63,48 @@ def find_pending(releases, base_sha):
     return None
 
 
+
+def superseded_sync_head(repo, ref_sha, base_sha):
+    """Reuse only an unchanged bot branch whose upstream changes are already in the base."""
+    if not re.fullmatch(r'[0-9a-f]{40}', ref_sha):
+        return ''
+    owner = repo.split('/', 1)[0]
+    endpoint = f'repos/{repo}/pulls'
+    prs = json.loads(gh('api', '--method', 'GET', endpoint,
+                       '-f', 'state=closed', '-f', f'head={owner}:{BRANCH}'))
+    for pr in prs:
+        head = pr.get('head') or {}
+        if ((pr.get('user') or {}).get('login') != 'github-actions[bot]'
+                or head.get('sha') != ref_sha
+                or head.get('ref') != BRANCH
+                or ((head.get('repo') or {}).get('full_name') or '').lower() != repo.lower()):
+            continue
+        marker = re.search(r'<!-- upstream-sync (\{[^\n]+\}) -->', pr.get('body') or '')
+        try:
+            meta = json.loads(marker.group(1)) if marker else {}
+        except ValueError:
+            continue
+        if not isinstance(meta, dict) or meta.get('head') != ref_sha:
+            continue
+        upstream = meta.get('upstream')
+        previous_base = meta.get('base')
+        if not all(isinstance(sha, str) and re.fullmatch(r'[0-9a-f]{40}', sha)
+                   for sha in (previous_base, upstream)):
+            continue
+        git('fetch', '--no-tags', 'origin', f'refs/heads/{BRANCH}')
+        if git('rev-parse', 'FETCH_HEAD').stdout.strip() != ref_sha:
+            return ''
+        parents = git('show', '-s', '--format=%P', ref_sha).stdout.split()
+        if parents != [previous_base, upstream]:
+            continue
+        included = git('merge-base', '--is-ancestor', upstream, base_sha, check=False)
+        if included.returncode == 0:
+            return ref_sha
+        if included.returncode != 1:
+            raise RuntimeError(f'Cannot verify superseded sync ancestry: {included.stderr}')
+    return ''
+
+
 def main():
     repo = os.environ['GITHUB_REPOSITORY']
     base = os.environ.get('DEFAULT_BRANCH', 'master')
@@ -111,11 +153,15 @@ def main():
     else:
         existing = git('ls-remote', '--heads', 'origin', f'refs/heads/{BRANCH}').stdout.strip()
         if existing:
+            old_sha = superseded_sync_head(repo, existing.split()[0], base_sha)
+        if existing and not old_sha:
             notice('Upstream sync branch needs manual recovery',
                    f'Branch `{BRANCH}` exists without an open synchronization PR. '
                    'This can happen if PR creation failed after a successful push. '
                    'Review the branch and open a PR or remove it before retrying; it will not be overwritten.')
             raise RuntimeError(f'{BRANCH} exists without an open sync PR; refusing to overwrite it')
+        if old_sha:
+            print(f'Reusing superseded sync branch at {old_sha} with a push lease')
 
     git('config', 'user.name', 'github-actions[bot]')
     git('config', 'user.email', '41898282+github-actions[bot]@users.noreply.github.com')
