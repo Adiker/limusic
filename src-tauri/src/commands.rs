@@ -249,6 +249,14 @@ pub async fn set_playback_params(
     state.set_playback_params(speed, semitones, reverb).await
 }
 
+/// Crossfade held off while the lyric editor is open or /review plays its song (#694). Session
+/// only: the crossfade setting is untouched.
+#[tauri::command]
+pub async fn set_crossfade_hold(state: St<'_>, on: bool) -> Result<(), String> {
+    state.set_crossfade_hold(on).await;
+    Ok(())
+}
+
 /// Vocal reduction. Session-only on purpose, never persisted, resets on restart like tempo/pitch.
 #[tauri::command]
 pub async fn set_karaoke(
@@ -582,11 +590,31 @@ pub async fn get_global_hotkeys(
     Ok(hotkeys.get_config())
 }
 
+/// What a desktop key binding runs for `--hotkey`, on Wayland only.
+#[derive(serde::Serialize)]
+pub struct HotkeyCommand {
+    /// The program to run: the AppImage file itself (its inner binary moves on every launch), else
+    /// this executable. `limusic-app` alone is on PATH only for the deb and rpm.
+    program: String,
+    /// Hyprland has no keyboard settings page, so Settings shows the config line to add.
+    hyprland: bool,
+}
+
 /// A Wayland session, where the X11 grab the hotkeys use only fires if the compositor passes keys
 /// on to XWayland (KDE Plasma does, GNOME does not). The GDK backend doesn't matter, the session does.
 #[tauri::command]
-pub fn global_hotkeys_on_wayland() -> bool {
-    cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some()
+pub fn global_hotkeys_on_wayland() -> Option<HotkeyCommand> {
+    if !cfg!(target_os = "linux") || std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return None;
+    }
+    let program = std::env::var("APPIMAGE")
+        .ok()
+        .or_else(|| std::env::current_exe().ok().map(|p| p.display().to_string()))
+        .unwrap_or_else(|| "limusic-app".into());
+    // Pasted into a shell command line, so a path with a space needs its quotes.
+    let program = if program.contains(' ') { format!("'{program}'") } else { program };
+    let hyprland = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some();
+    Some(HotkeyCommand { program, hyprland })
 }
 
 #[tauri::command]
@@ -610,8 +638,12 @@ pub async fn reset_global_hotkeys(
     hotkeys: State<'_, Arc<crate::hotkeys::HotkeysManager>>,
 ) -> Result<crate::hotkeys::HotkeyRegisterResult, String> {
     // Resets the bindings only: the default has hotkeys off, and the button is on the enabled page.
+    let prev = hotkeys.get_config();
     let default_config = crate::hotkeys::HotkeysConfig {
-        enabled: hotkeys.get_config().enabled,
+        enabled: prev.enabled,
+        target_playlist_id: prev.target_playlist_id,
+        target_playlist_name: prev.target_playlist_name,
+        notify_playlist_toggle: prev.notify_playlist_toggle,
         ..Default::default()
     };
     let result = hotkeys.apply_config(&app, default_config);
@@ -1032,7 +1064,16 @@ pub async fn set_mini_compact(app: tauri::AppHandle, compact: bool) -> Result<()
 /// The arguments this process was launched with, handed over once (#348). See `LAUNCH_ARGS`.
 #[tauri::command]
 pub fn take_launch_args() -> Vec<String> {
-    std::mem::take(&mut *crate::LAUNCH_ARGS.lock().unwrap())
+    crate::LAUNCH_ARGS.lock().unwrap().take().unwrap_or_default()
+}
+
+/// The last time a window's web process died or hung and the page was reloaded (#807), handed
+/// over once so the main window can say so. Always `None` off Linux.
+#[tauri::command]
+pub fn take_web_recovery(
+    slot: State<'_, crate::webhealth::RecoverySlot>,
+) -> Option<crate::webhealth::WebRecovery> {
+    slot.take()
 }
 
 #[tauri::command]
@@ -1548,6 +1589,7 @@ pub async fn get_playlist(
             continuation: None,
             owned: false, // nothing to rename or delete; it rebuilds itself from what you play
             collaborative: false,
+            contributor: false,
             sort_menu: None, // built from local history, so YouTube has no order to give
             suggestions: None,
         });
@@ -1591,19 +1633,60 @@ pub fn play_counts(state: St<'_>) -> std::collections::HashMap<String, i64> {
     state.db.play_counts(0).into_iter().collect()
 }
 
-/// The stats page (#396): everything heard since `since` (unix secs, 0 for all time). The page
-/// picks the window, because the calendar it is drawn against is the webview's.
+/// The stats page (#396): everything heard since `since` (unix secs, 0 for all time), up to `until`
+/// or now. The page picks the window, because the calendar it is drawn against is the webview's.
+/// The Recap passes `until`, since in January it looks back at a year that has ended, and asks for
+/// more top songs (`top`, at most 100) to save as a playlist.
 #[tauri::command]
-pub fn listening_stats(state: St<'_>, since: i64) -> crate::stats::Stats {
-    let now = now_secs();
+pub fn listening_stats(
+    state: St<'_>,
+    since: i64,
+    until: Option<i64>,
+    top: Option<usize>,
+) -> crate::stats::Stats {
+    let now = until.map_or(now_secs(), |u| u.clamp(0, now_secs()));
     let since = since.clamp(0, now);
     let raw = state.db.listening(since, now);
     let all_time = !matches!(raw.first_at, Some(first) if since > first);
-    let mut stats = crate::stats::shape(raw, all_time);
+    let top = top.unwrap_or(crate::stats::TOP_SONGS).min(100);
+    let mut stats = crate::stats::shape(raw, all_time, top);
     for t in &mut stats.top_songs {
         t.song = shed_queue_context(std::mem::take(&mut t.song));
     }
+    if let Some(f) = &mut stats.first_song {
+        f.song = shed_queue_context(std::mem::take(&mut f.song));
+    }
     stats
+}
+
+/// The Recap's listening clock: the three songs played most in `[since, until)` at a local hour
+/// from `from` up to `to` (round past midnight when `from` is the larger).
+#[tauri::command]
+pub fn recap_hour_songs(
+    state: St<'_>,
+    since: i64,
+    until: i64,
+    from: i64,
+    to: i64,
+) -> Vec<crate::stats::TopSong> {
+    let rows = state.db.hour_songs(since, until.min(now_secs()), from, to);
+    let mut songs = crate::stats::hour_songs(rows, 3);
+    for t in &mut songs {
+        t.song = shed_queue_context(std::mem::take(&mut t.song));
+    }
+    songs
+}
+
+/// The Recap's day-by-day grid for its song of the year: plays of `video_id` per local day in
+/// `[since, until)`.
+#[tauri::command]
+pub fn recap_song_days(
+    state: St<'_>,
+    video_id: String,
+    since: i64,
+    until: i64,
+) -> Vec<(String, i64)> {
+    state.db.song_days(&video_id, since, until.min(now_secs()))
 }
 
 /// Home's Familiar Artists and the community shelf's seed (#497): the `limit` most played artists
@@ -1937,11 +2020,28 @@ fn require_login(state: &Arc<AppState>) -> Result<&innertube::YouTubeClient, Str
 /// mutually exclusive, so a dislike un-likes in the same call and the UI never has to send two.
 #[tauri::command]
 pub async fn rate(state: St<'_>, video_id: String, rating: Rating) -> Result<(), String> {
-    let client = require_login(&state)?;
+    write_rating(&state, &video_id, rating).await
+}
+
+/// The rating write and what moves with it here: the Liked Music index and the queue's copies,
+/// which the toggle-playlist hotkey reads to decide between like and unlike.
+pub(crate) async fn write_rating(
+    state: &Arc<AppState>,
+    video_id: &str,
+    rating: Rating,
+) -> Result<(), String> {
+    let client = require_login(state)?;
     // Before the write, not after: a `refresh_from_next` round trip already in flight was asked
     // before this rating existed, so its answer is stale from here on either way (issue #93).
     state.rate_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    state.it.rate(client, &video_id, rating).await.map_err(|e| e.to_string())
+    state.it.rate(client, video_id, rating).await.map_err(|e| e.to_string())?;
+    if rating == Rating::Like {
+        state.db.add_playlist_track(LIKED_MUSIC_ID, video_id);
+    } else {
+        state.db.remove_playlist_track(LIKED_MUSIC_ID, video_id);
+    }
+    state.set_queue_rating(video_id, rating).await;
+    Ok(())
 }
 
 /// Add a song to the library (Library ▸ Songs), or take it out. `token` comes from the row's own
@@ -1968,7 +2068,7 @@ pub async fn set_album_saved(
 /// Login, plus the guard every playlist edit needs. Two ids never reach `edit_playlist`: On Repeat
 /// has no YouTube playlist behind it, and Liked Music is an auto-playlist YouTube edits through the
 /// rating endpoint instead. Both answer 400 there.
-fn editable_playlist<'a>(
+pub(crate) fn editable_playlist<'a>(
     state: &'a Arc<AppState>,
     playlist_id: &str,
 ) -> Result<&'a innertube::YouTubeClient, String> {
@@ -1990,7 +2090,7 @@ fn editable_playlist<'a>(
 /// us nothing: `search` responses carry no `likeStatus` at all (live-checked 2026-08-28), so
 /// membership of this list is the only way a result can draw its heart filled. Not shown in the
 /// "saved in" chip, though: the thumbs-up already says it (the UI filters it out there).
-const LIKED_MUSIC_ID: &str = "VLLM";
+pub(crate) const LIKED_MUSIC_ID: &str = "VLLM";
 /// When the index was last crawled, as unix seconds. `_v2`: the key changed when Liked Music joined
 /// the index, so an install with a fresh stamp re-crawled once instead of showing hearts empty for
 /// another six hours.
@@ -2013,7 +2113,7 @@ const PLAYLIST_INDEX_TTL_SECS: i64 = 6 * 3600;
 /// Continuation pages per playlist. YouTube hands back 100 tracks a page, so this covers 5000 of
 /// them. ponytail: a hard stop, not paging state. A playlist past it marks its first 5000 tracks
 /// and no more, which beats one pathological list turning a sync into hundreds of requests.
-const PLAYLIST_INDEX_MAX_PAGES: usize = 50;
+pub(crate) const PLAYLIST_INDEX_MAX_PAGES: usize = 50;
 
 /// videoId → the ids of your playlists holding it, straight from SQLite with no network at all,
 /// so a track list can draw the "saved" mark on its first paint. Empty until the first sync.
@@ -2069,11 +2169,12 @@ pub async fn sync_playlist_index(
             indexed.push(item.id);
             continue;
         };
-        // A collaborative playlist reads `owned: false` (YouTube drops the editable header on it)
-        // but is one you add to and remove from, so the membership index has to cover it too.
-        // Liked Music is exempt: YouTube sends it without the editable header, so it reads
-        // `owned: false` even though it is yours.
-        if item.id != LIKED_MUSIC_ID && !page.owned && !page.collaborative {
+        // A collaborative playlist you were invited to reads `owned: false` (YouTube drops the
+        // editable header on it) but is one you add to and remove from, so the membership index
+        // has to cover it too. One you only saved is collaborative as well, but not yours to add
+        // to (#546): `contributor` tells them apart. Liked Music is exempt: YouTube sends it
+        // without the editable header, so it reads `owned: false` even though it is yours.
+        if item.id != LIKED_MUSIC_ID && !page.owned && !page.contributor {
             readonly.push(item.id);
             continue;
         }
@@ -2597,15 +2698,15 @@ pub async fn delete_playlist(state: St<'_>, playlist_id: String) -> Result<(), S
 // edit, cover, delete), and each one answers it from SQLite before any of the YouTube path runs.
 // That is what lets every playlist surface in the UI take both kinds without branching.
 
-const GONE: &str = "This playlist is no longer on this device.";
+pub(crate) const GONE: &str = "This playlist is no longer on this device.";
 
 /// `LOCALPLAYLIST:<n>` → n. An id with the prefix and no number is still not YouTube's, so it is
 /// an error rather than a fall-through to a browse YouTube would 400.
-fn local_key(id: &str) -> Result<i64, String> {
+pub(crate) fn local_key(id: &str) -> Result<i64, String> {
     id.strip_prefix(LOCAL_PLAYLIST_PREFIX).and_then(|n| n.parse().ok()).ok_or_else(|| GONE.into())
 }
 
-fn db_err(e: rusqlite::Error) -> String {
+pub(crate) fn db_err(e: rusqlite::Error) -> String {
     match e {
         rusqlite::Error::QueryReturnedNoRows => GONE.into(),
         e => e.to_string(),
@@ -2663,6 +2764,7 @@ fn local_playlist_page(state: &Arc<AppState>, id: &str) -> Result<PlaylistPage, 
         continuation: None, // it is all here: nothing to page through
         owned: true,
         collaborative: false,
+        contributor: false,
         sort_menu: None, // no server to keep an order, so every sort is done on the page
         suggestions: None, // YouTube suggests only for its own playlists
     })
@@ -3404,6 +3506,56 @@ pub async fn save_synced_lyrics(
     let path = file.into_path().map_err(|e| e.to_string())?;
     std::fs::write(path, text).map_err(|e| e.to_string())?;
     Ok(true)
+}
+
+/// The Recap's share card: a PNG the page drew, sent as the raw request body. Only a PNG: this
+/// writes wherever the user points the dialog, so it never writes anything else.
+fn recap_png(request: &tauri::ipc::Request<'_>) -> Result<Vec<u8>, String> {
+    match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => {
+            Ok(bytes.clone())
+        }
+        _ => Err("not a png".into()),
+    }
+}
+
+/// Save the Recap's share card wherever the user picks, named by `x-file-name`. `false` when the
+/// dialog was cancelled. The dialog opens here, as for `save_synced_lyrics`, so the page never
+/// hands over a path to write to.
+#[tauri::command]
+pub async fn save_recap_card(
+    app: tauri::AppHandle,
+    window: tauri::Window,
+    request: tauri::ipc::Request<'_>,
+) -> Result<bool, String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let png = recap_png(&request)?;
+    let name = request
+        .headers()
+        .get("x-file-name")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| urlencoding::decode(v).ok())
+        .map_or_else(|| "limusic-recap.png".to_owned(), |v| v.into_owned());
+    let dialog =
+        app.dialog().file().set_parent(&window).add_filter("PNG", &["png"]).set_file_name(name);
+    let Some(file) = dialog.blocking_save_file() else { return Ok(false) };
+    let path = file.into_path().map_err(|e| e.to_string())?;
+    std::fs::write(path, png).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// The Recap's share card onto the clipboard as an image, for pasting into a chat.
+#[tauri::command]
+pub async fn copy_recap_card(
+    app: tauri::AppHandle,
+    request: tauri::ipc::Request<'_>,
+) -> Result<(), String> {
+    use tauri_plugin_clipboard_manager::ClipboardExt;
+
+    let png = recap_png(&request)?;
+    let image = tauri::image::Image::from_bytes(&png).map_err(|e| e.to_string())?;
+    app.clipboard().write_image(&image).map_err(|e| e.to_string())
 }
 
 // --- Changelog ------------------------------------------------------------------------------
