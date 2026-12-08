@@ -221,7 +221,6 @@ jobs:
           work="$(mktemp -d)"
           trap 'rm -rf "$work"' EXIT
           chmod 755 "$work"
-          sources=/etc/apt/sources.list.d/ubuntu.sources
           apt_cmd=(apt-get
             -o "Dir::Etc::sourcelist=$work/ubuntu.sources"
             -o Dir::Etc::sourceparts=-
@@ -231,14 +230,20 @@ jobs:
           download_deps() {
             local mirror="$1"
             echo "Downloading Ubuntu build dependencies from $mirror"
-            sed -E \
-              -e "s#https?://([[:alnum:].-]+[.])?archive[.]ubuntu[.]com/ubuntu#${mirror}#g" \
-              -e 's#http://security[.]ubuntu[.]com/ubuntu#https://security.ubuntu.com/ubuntu#g' \
-              "$sources" > "$work/ubuntu.sources" || return 1
-            if ! grep -Fq "$mirror" "$work/ubuntu.sources"; then
-              echo "::error::No Ubuntu archive URI found in $sources"
-              return 1
-            fi
+            # Don't assume the runner uses literal archive URLs; its sources can use a mirror list.
+            cat > "$work/ubuntu.sources" <<EOF || return 1
+          Types: deb
+          URIs: $mirror
+          Suites: noble noble-updates noble-backports
+          Components: main restricted universe multiverse
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+
+          Types: deb
+          URIs: https://security.ubuntu.com/ubuntu
+          Suites: noble-security
+          Components: main restricted universe multiverse
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          EOF
             sudo timeout --kill-after=5s 45s "${apt_cmd[@]}" -o APT::Update::Error-Mode=any update &&
               sudo timeout --kill-after=5s 150s "${apt_cmd[@]}" \
                 install -y --no-install-recommends --download-only "${packages[@]}"
