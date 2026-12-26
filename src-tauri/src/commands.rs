@@ -928,7 +928,7 @@ fn tally_data_dir(dir: &std::path::Path) -> StorageUsage {
             // Also a quarantined `limusic.corrupt-<stamp>.sqlite`.
             n if n.starts_with("limusic.") && n.contains("sqlite") => &mut u.library,
             n if n.starts_with("limusic.") => &mut u.other,
-            "cipher_cache" | "covers" | "app-icon.png" => &mut u.other,
+            "cipher_cache" | "covers" | "app-icon.png" | "lyric-drafts" => &mut u.other,
             _ => &mut u.web,
         };
         *slot += disk_size(&entry.path());
@@ -3454,6 +3454,69 @@ pub async fn limusic_my_rejection(
     Ok(crate::limusic::my_rejection(state.inner(), &video_id).await)
 }
 
+/// A lyric editor draft per song, as `<data dir>/lyric-drafts/<video id>.json`: the same files the
+/// native app reads and writes, so a draft started in one app opens in the other.
+fn lyric_draft_path(app: &tauri::AppHandle, video_id: &str) -> Result<std::path::PathBuf, String> {
+    if !crate::limusic::plausible_id(video_id) {
+        return Err("not a video id".into());
+    }
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    Ok(dir.join("lyric-drafts").join(format!("{video_id}.json")))
+}
+
+/// `None` only when there is no draft: a file that cannot be read is an error, so the move from
+/// localStorage never writes over it.
+#[tauri::command]
+pub fn lyric_draft_read(app: tauri::AppHandle, video_id: String) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(lyric_draft_path(&app, &video_id)?) {
+        Ok(json) => Ok(Some(json)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// `None` deletes it. Written beside the old one and moved over it, so a crash keeps the last draft.
+#[tauri::command]
+pub fn lyric_draft_write(
+    app: tauri::AppHandle,
+    video_id: String,
+    json: Option<String>,
+) -> Result<(), String> {
+    let path = lyric_draft_path(&app, &video_id)?;
+    let Some(json) = json else {
+        return match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        };
+    };
+    let write = || {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, json)?;
+        std::fs::rename(&tmp, &path)
+    };
+    write().map_err(|e: std::io::Error| e.to_string())
+}
+
+/// Every stored draft as `(video id, json)`, unparsed: the UI checks each one.
+#[tauri::command]
+pub fn lyric_drafts(app: tauri::AppHandle) -> Vec<(String, String)> {
+    let Ok(dir) = app.path().app_data_dir() else { return Vec::new() };
+    std::fs::read_dir(dir.join("lyric-drafts"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            let id = name.strip_suffix(".json")?;
+            let json = std::fs::read_to_string(e.path()).ok()?;
+            crate::limusic::plausible_id(id).then(|| (id.to_owned(), json))
+        })
+        .collect()
+}
+
 /// Reviewers' notes on my lyrics, newest first.
 #[tauri::command]
 pub async fn limusic_notes(state: St<'_>) -> Result<Vec<crate::limusic::Note>, String> {
@@ -3559,8 +3622,6 @@ pub async fn backup_export(
 
     let web: std::collections::BTreeMap<String, String> =
         serde_json::from_str(&web).map_err(|_| "unreadable".to_owned())?;
-    let backup = crate::backup::export(&state.db, &kinds, web)?;
-    let text = serde_json::to_string_pretty(&backup).map_err(|e| e.to_string())?;
     // On the window, like `save_synced_lyrics`: on Windows a dialog with no owner opens behind.
     let dialog =
         app.dialog().file().set_parent(&window).add_filter(&filter, &["json"]).set_file_name(&name);
@@ -3568,7 +3629,13 @@ pub async fn backup_export(
         return Ok(false);
     };
     let path = file.into_path().map_err(|e| e.to_string())?;
-    std::fs::write(path, text).map_err(|e| e.to_string())?;
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let backup = crate::backup::export(&db, &kinds, web)?;
+        crate::backup::write_file(&path, &backup, true)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     Ok(true)
 }
 
@@ -3595,12 +3662,19 @@ pub async fn backup_manifest(path: String) -> Result<crate::backup::Manifest, St
 #[tauri::command]
 pub async fn backup_restore(
     state: St<'_>,
+    automatic: State<'_, Arc<crate::auto_backup::AutoBackup>>,
     path: String,
     kinds: Vec<String>,
 ) -> Result<crate::backup::Restored, String> {
-    let text = std::fs::read_to_string(&path).map_err(|_| "unreadable".to_owned())?;
-    let backup = crate::backup::parse(&text)?;
-    crate::backup::restore(&state.db, &backup, &kinds)
+    let db = state.db.clone();
+    let automatic = automatic.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let text = std::fs::read_to_string(&path).map_err(|_| "unreadable".to_owned())?;
+        let backup = crate::backup::parse(&text)?;
+        automatic.restore(&db, &backup, &kinds)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// The Recap's share card: a PNG the page drew, sent as the raw request body. Only a PNG: this

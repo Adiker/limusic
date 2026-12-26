@@ -45,6 +45,7 @@
 	import { win } from '$lib/win.svelte';
 	import { lt } from '$lib/lt.svelte';
 	import AppearanceSettings from '$lib/components/AppearanceSettings.svelte';
+	import AutomaticBackupSettings from '$lib/components/AutomaticBackupSettings.svelte';
 	import Changelog from '$lib/components/Changelog.svelte';
 	import DiscordSettings from '$lib/components/DiscordSettings.svelte';
 	import ExperimentalBadge from '$lib/components/ExperimentalBadge.svelte';
@@ -59,6 +60,7 @@
 		openDownloadPage,
 		recheckForUpdates
 	} from '$lib/updater.svelte';
+	import { loadNativeOffer, nativeState, nativeStatus, switchToNative } from '$lib/native.svelte';
 	import { getVersion } from '@tauri-apps/api/app';
 	import { t, tEn, setLocale, currentLocale, LOCALES, type TranslationKey } from '$lib/i18n.svelte';
 	import { SETTINGS, indexSettings, type SettingEntry, type SettingsTab } from '$lib/settings-search';
@@ -166,6 +168,7 @@
 				loadKaraoke();
 			}
 			updateResult = null;
+			loadNativeOffer();
 		});
 	});
 
@@ -272,16 +275,9 @@
 	let returnToSettings = false;
 
 	function refreshDraftCount() {
-		try {
-			const entries: [string, string | null][] = [];
-			for (let i = 0; i < localStorage.length; i++) {
-				const k = localStorage.key(i);
-				if (k) entries.push([k, localStorage.getItem(k)]);
-			}
-			draftCount = listDrafts(entries).length;
-		} catch {
-			draftCount = 0;
-		}
+		api.lyricDrafts()
+			.then((entries) => (draftCount = listDrafts(entries).length))
+			.catch(() => (draftCount = 0));
 	}
 
 	function openDraftsDialog() {
@@ -519,6 +515,7 @@
 			...(IS_MAC ? ['settings.playback.auto_pause_other_audio'] : []),
 			...(systemTitlebarFixed ? ['settings.general.system_titlebar'] : []),
 			...(betaAvailable ? [] : ['settings.about.beta']),
+			...(nativeState.offer ? [] : ['try_native.title']),
 			...(karaokeAvailability.gpuSupported ? [] : ['karaoke.settings.device'])
 		])
 	);
@@ -1406,6 +1403,7 @@
 									control: backupRestoreButton,
 									tall: true
 								})}
+								<AutomaticBackupSettings />
 							</div>
 						</section>
 					{:else if tab === 'about'}
@@ -1470,6 +1468,19 @@
 										desc: t('settings.about.beta_hint'),
 										control: betaSwitch,
 										tall: true
+									})}
+								{/if}
+								{#if nativeState.offer}
+									{@render row({
+										title: t('try_native.title'),
+										desc:
+											nativeStatus() ||
+											t(nativeState.offer.canSwitch ? 'try_native.hint' : 'try_native.hint_download', {
+												version: nativeState.offer.version
+											}),
+										control: nativeButton,
+										tall: true,
+										below: nativeState.error ? nativeAlert : undefined
 									})}
 								{/if}
 							</div>
@@ -1862,6 +1873,18 @@
 			{updateState.checking ? t('settings.about.checking_updates') : t('settings.about.check_updates')}
 		</Button>
 	{/if}
+{/snippet}
+
+{#snippet nativeButton()}
+	<Button size="sm" onclick={switchToNative} disabled={nativeState.progress !== null || updateState.installing}>
+		{nativeState.offer?.canSwitch ? t('try_native.try') : t('try_native.download')}
+	</Button>
+{/snippet}
+
+{#snippet nativeAlert()}
+	<Alert variant="destructive">
+		<AlertDescription>{nativeState.error}</AlertDescription>
+	</Alert>
 {/snippet}
 
 {#snippet updateAlert()}

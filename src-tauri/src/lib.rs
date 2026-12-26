@@ -2,6 +2,7 @@
 
 mod appicon;
 mod audioproxy;
+mod auto_backup;
 mod autopause;
 mod backup;
 mod blocked;
@@ -32,6 +33,7 @@ mod lyrics;
 mod matugen;
 mod media;
 mod mini;
+mod native;
 #[cfg(target_os = "linux")]
 mod nativevideo;
 #[cfg(windows)]
@@ -483,20 +485,50 @@ fn release_on_destroy(webview: &tauri::Webview) {
 /// places the window there, so the bug cannot happen.
 fn keep_on_screen(w: &tauri::WebviewWindow) {
     let (Ok(p), Ok(size)) = (w.outer_position(), w.outer_size()) else { return };
-    if mini::on_a_display(w, p, size) {
+    if !mini::on_a_display(w, p, size) {
+        tracing::info!(x = p.x, y = p.y, "main window restored off-screen, centering it");
+        // A maximized window has to come back to its normal size to move: maximizing again then
+        // fills the display it was centered on.
+        let maximized = w.is_maximized().unwrap_or(false);
+        if maximized {
+            let _ = w.unmaximize();
+        }
+        let _ = w.center();
+        if maximized {
+            let _ = w.maximize();
+        }
+    }
+    fit_on_display(w);
+}
+
+/// Shrink the main window onto its display if the window-state plugin restored it bigger than
+/// that display (#984). The plugin puts the saved size back without checking it against any
+/// monitor, and the middle-of-the-window test above passes a window stretched across two
+/// displays, so it opened that way on every launch until the user snapped it. A maximized window
+/// is left alone: maximizing already fits it to one display.
+fn fit_on_display(w: &tauri::WebviewWindow) {
+    if w.is_maximized().unwrap_or(false) {
         return;
     }
-    tracing::info!(x = p.x, y = p.y, "main window restored off-screen, centering it");
-    // A maximized window has to come back to its normal size to move: maximizing again then fills
-    // the display it was centered on.
-    let maximized = w.is_maximized().unwrap_or(false);
-    if maximized {
-        let _ = w.unmaximize();
-    }
-    let _ = w.center();
-    if maximized {
-        let _ = w.maximize();
-    }
+    let (Ok(outer), Ok(inner), Ok(Some(m))) = (w.outer_size(), w.inner_size(), w.current_monitor())
+    else {
+        return;
+    };
+    let area = m.work_area();
+    let Some((at, fit)) = mini::fit_into(outer, *m.size(), area.position, area.size) else {
+        return;
+    };
+    tracing::info!(
+        width = outer.width,
+        height = outer.height,
+        "main window restored bigger than its display, shrinking it"
+    );
+    // set_size takes the inner size; the outer one can carry a frame or shadow on top.
+    let _ = w.set_size(tauri::PhysicalSize::new(
+        fit.width.saturating_sub(outer.width.saturating_sub(inner.width)),
+        fit.height.saturating_sub(outer.height.saturating_sub(inner.height)),
+    ));
+    let _ = w.set_position(at);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -719,7 +751,7 @@ fn webview2_failed() -> ! {
 /// which `run` sets once it has read this. Windows keeps it too: the updater starts the per-user
 /// NSIS installer with a plain ShellExecute, and the installer starts the new version the same way.
 static AUTOSTARTED: AtomicBool = AtomicBool::new(false);
-const RESTARTED_ENV: &str = "LIMUSIC_RESTARTED";
+pub(crate) const RESTARTED_ENV: &str = "LIMUSIC_RESTARTED";
 
 /// What a cold launch was given, so `limusic-app 'https://music.youtube.com/watch?v=…'` or a
 /// `limusic://…` deep link opens once the SPA has mounted (#348). Taken once by
@@ -799,6 +831,9 @@ fn autostart_entry_lost(name: &str) -> bool {
 /// §startup.
 pub fn run() {
     let _ = STARTED.set(std::time::Instant::now());
+    // Before anything else, the window and the single-instance guard included: once the user moved
+    // to the new Limusic, this launch is its (D119).
+    native::hand_over();
     // Must happen before any webview exists: the limit is inherited by the web processes WebKit
     // forks, and cannot be raised for them afterwards.
     #[cfg(target_os = "linux")]
@@ -1068,6 +1103,9 @@ pub fn run() {
             let data_dir = app.path().app_data_dir().unwrap_or_else(|_| std::env::temp_dir());
             std::fs::create_dir_all(&data_dir).ok();
             init_logging(&data_dir);
+            if let Some(why) = native::NOT_HANDED.get() {
+                tracing::warn!("native: the launch stayed here: {why}");
+            }
             // Last.fm's API key and secret, read once here: the environment, then
             // `<config dir>/lastfm.keys`, then whatever this build baked in. A distro package
             // cannot ship a secret, so the same binary has to find one on the machine (see
@@ -1298,6 +1336,9 @@ pub fn run() {
                 downloads,
             ));
             app.manage(app_state.clone());
+            let automatic_backup = Arc::new(auto_backup::AutoBackup::new(&db));
+            app.manage(automatic_backup.clone());
+            auto_backup::start(handle.clone(), automatic_backup, db.clone());
 
             app_state.set_auto_pause_enabled(
                 app_state.db.get_setting("auto_pause_other_audio").as_deref() == Some("true"),
@@ -1797,6 +1838,9 @@ pub fn run() {
             commands::limusic_live_lyrics,
             commands::limusic_review,
             commands::limusic_my_rejection,
+            commands::lyric_draft_read,
+            commands::lyric_draft_write,
+            commands::lyric_drafts,
             commands::limusic_admin_accounts,
             commands::limusic_admin_update,
             commands::limusic_notes,
@@ -1808,6 +1852,9 @@ pub fn run() {
             commands::backup_live,
             commands::backup_manifest,
             commands::backup_restore,
+            auto_backup::auto_backup_status,
+            auto_backup::set_auto_backup,
+            auto_backup::sync_auto_backup_web_prefs,
             commands::lastfm_connect,
             commands::lastfm_disconnect,
             commands::lastfm_status,
@@ -1821,6 +1868,8 @@ pub fn run() {
             commands::release_notes,
             commands::can_self_update,
             commands::check_beta_update,
+            native::native_offer,
+            native::try_native,
             commands::open_external,
             commands::quit_app,
             commands::diagnostics,
@@ -2050,6 +2099,7 @@ fn spawn_event_pump(
                     state.on_lookahead_failed().await;
                 }
                 PlayerEvent::VideoFailed(audio) => state.on_video_failed(&audio).await,
+                PlayerEvent::Starving(path) => state.on_starving(&path).await,
                 PlayerEvent::Error(msg) => {
                     tracing::error!(error = %msg, "player error");
                     let _ = app.emit("playback-error", serde_json::json!({ "message": msg }));

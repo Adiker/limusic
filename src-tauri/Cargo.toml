@@ -29,6 +29,8 @@ tauri-plugin-single-instance = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-global-shortcut = "2"
 rusqlite = { version = "0.32", features = ["bundled"] }
+# The profile's folder before Tauri runs (native.rs `hand_over`). The version tauri itself uses.
+dirs = "6"
 # Phase 2 extraction stack (cipher + PoToken). context/04, 05, 13.
 # BotGuard runs under deno_core + JSDOM, NOT in a hidden webview. Every token a real browser engine
 # mints is rejected by googlevideo; a minimal-DOM runtime is the only one that produces an accepted
@@ -63,6 +65,7 @@ md-5 = "0.10"
 sha2 = "0.10"
 lofty = "0.22.2"
 tauri-plugin-dialog = "2.7.2"
+tempfile = "3.27"
 tauri-plugin-window-state = "2.4.1"
 tauri-plugin-clipboard-manager = "2.3.2"
 # Romanized lyrics (#202, romanize.rs). lindera's build script downloads IPADIC (~12 MB, from

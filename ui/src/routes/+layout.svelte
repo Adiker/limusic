@@ -14,6 +14,7 @@
 	import { cancelRestore, restoreTo } from '$lib/scrollrestore';
 	import { onMount, untrack } from 'svelte';
 	import { getCurrentWindow } from '@tauri-apps/api/window';
+	import { listen } from '@tauri-apps/api/event';
 	import { fly } from 'svelte/transition';
 	import { cubicOut } from 'svelte/easing';
 	import {
@@ -27,7 +28,7 @@
 	import { watchLimusic } from '$lib/limusic.svelte';
 	import { thumb } from '$lib/thumb';
 	import { t } from '$lib/i18n.svelte';
-	import { blockForeignDrag, dragScroll } from '$lib/dnd';
+	import { blockForeignDrag, blockStrayDrag, dragScroll } from '$lib/dnd';
 	import { notePress, skipSelectClick, suppressNative } from '$lib/menu';
 	import Sidebar from '$lib/components/Sidebar.svelte';
 	import Titlebar from '$lib/components/Titlebar.svelte';
@@ -58,7 +59,9 @@
 	import KeyboardShortcuts from '$lib/components/KeyboardShortcuts.svelte';
 	import { Button } from '$lib/components/ui/button';
 	import { auth, initApp, np, pageCover, playback, prefs, toast, ui } from '$lib/player.svelte';
-	import { diagnostics, isLocalId } from '$lib/api';
+	import { autoBackupStatus, diagnostics, isLocalId } from '$lib/api';
+	import { syncBackupWebPrefs } from '$lib/automatic-backup';
+	import { watchWebPrefs } from '$lib/webprefs';
 	import { copyText } from '$lib/clipboard';
 	import { video } from '$lib/video.svelte';
 	import { initWin, windowCorners } from '$lib/win.svelte';
@@ -73,6 +76,7 @@
 		checkForUpdatesQuiet,
 		QUIET_INTERVAL_MS
 	} from '$lib/updater.svelte';
+	import { nativeState, nativeStatus, notNow, offerNativeOnce, switchToNative } from '$lib/native.svelte';
 
 	// SvelteKit's `snapshot` keys a saved scroll to the *history entry*: two visits to the same URL
 	// each restore the position they left at, where a URL→scroll Map would collapse both onto the
@@ -224,7 +228,8 @@
 		}
 		// First: it reveals the window (see initWin).
 		const teardownWin = initWin();
-		checkForUpdatesQuiet();
+		// The new Limusic's banner waits for the update check, which takes the same spot first.
+		checkForUpdatesQuiet().then(offerNativeOnce);
 		// Repeat while the app stays open: ✕ hides to tray by default, so this component can stay
 		// mounted for days and a mount-only check would never see a release published in between.
 		const updateTimer = setInterval(checkForUpdatesQuiet, QUIET_INTERVAL_MS);
@@ -233,7 +238,48 @@
 		const teardownZoom = initZoom();
 		const teardownShortcuts = initShortcuts();
 		initImport();
+		let syncing = false;
+		let changed = false;
+		let mounted = true;
+		const syncPrefs = async () => {
+			changed = true;
+			if (syncing) return;
+			syncing = true;
+			while (mounted && changed) {
+				changed = false;
+				try {
+					await syncBackupWebPrefs();
+				} catch (error) {
+					console.error('Could not cache web preferences for automatic backup', error);
+				}
+			}
+			syncing = false;
+		};
+		const stopWatchingPrefs = watchWebPrefs(syncPrefs);
+		window.addEventListener('storage', syncPrefs);
+		let reportedBackupFailure = false;
+		const showBackupFailure = (error: string) => {
+			reportedBackupFailure = true;
+			toast.error(t('settings.data.auto_backup_failed', { error }));
+		};
+		const backupListener = listen<string>('auto-backup-failed', ({ payload: error }) => {
+			showBackupFailure(error);
+		}).catch((error) => {
+			console.error('Automatic backup listener failed', error);
+		});
+		void backupListener.then(async () => {
+			// A persisted schedule can fail before the webview has mounted.
+			const status = await autoBackupStatus();
+			if (mounted && !reportedBackupFailure && status.schedule.enabled && status.error) {
+				showBackupFailure(status.error);
+			}
+		}).catch((error) => console.error('Could not read automatic backup status', error));
+		void syncPrefs();
 		return () => {
+			mounted = false;
+			stopWatchingPrefs();
+			window.removeEventListener('storage', syncPrefs);
+			void backupListener.then((unlisten) => unlisten?.());
 			clearInterval(updateTimer);
 			teardownApp();
 			teardownLimusic();
@@ -251,6 +297,7 @@
 <!-- A Spotify export, CSV or link dropped anywhere opens the import (#375); anything else foreign is
      refused as before. -->
 <svelte:window
+	ondragstartcapture={blockStrayDrag}
 	ondragover={blockForeignDrag}
 	ondrop={(e) => handleImportDrop(e) || blockForeignDrag(e)}
 	oncontextmenu={suppressNative}
@@ -456,6 +503,29 @@
 						onclick={() => (updateState.available = null)}
 					>
 						<HugeiconsIcon icon={Cancel01Icon} strokeWidth={2} />
+					</Button>
+				{/if}
+			</div>
+		</div>
+	{/if}
+
+	{#if nativeState.banner && !updateState.available}
+		<div
+			transition:fly={{ y: 16, duration: 220, easing: cubicOut }}
+			class="pointer-events-none fixed inset-x-0 bottom-24 z-[100] flex justify-center px-4"
+		>
+			<div
+				class="pointer-events-auto flex max-w-xl items-center gap-3 rounded-lg border bg-card px-4 py-2 text-sm shadow-lg"
+			>
+				<span class="min-w-0">{nativeState.error || nativeStatus() || t('try_native.banner')}</span>
+				{#if !nativeState.error}
+					<Button size="sm" class="shrink-0" onclick={switchToNative} disabled={nativeState.progress !== null || updateState.installing}>
+						{t('try_native.try')}
+					</Button>
+				{/if}
+				{#if nativeState.progress === null}
+					<Button variant="ghost" size="sm" class="shrink-0" onclick={notNow}>
+						{nativeState.error ? t('common.close') : t('try_native.not_now')}
 					</Button>
 				{/if}
 			</div>
