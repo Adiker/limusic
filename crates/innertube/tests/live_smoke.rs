@@ -1,4 +1,4 @@
-//! Live-YouTube extraction smoke test (context/17). NOT in the default run:
+//! Live-YouTube extraction smoke test. NOT in the default run:
 //!   cargo test -p innertube --features integration-tests -- --nocapture
 #![cfg(feature = "integration-tests")]
 
@@ -17,7 +17,7 @@ const VIDEO_ID: &str = "xl9cFAOKg_Y"; // the id from the user's failing run
 /// delivered nothing to the user in issue #292.
 ///
 /// `Accept-Encoding: identity` on both: a range and a content-encoding do not mix, and this is
-/// also the shape `src-tauri/src/audioproxy.rs` fetches with in the real app.
+/// also the shape `crates/core/src/audioproxy.rs` fetches with in the real app.
 async fn probe(
     url: &str,
     ua: Option<&str>,
@@ -52,7 +52,7 @@ enum Leg {
     Streams(i32),
     /// Resolved, but googlevideo will not serve the whole file (the KI-11 cap).
     Capped(i32),
-    /// Needs the cipher and a minted PoToken, which live in `limusic-app`, not here.
+    /// Needs the cipher and a minted PoToken, which live in `limusic-core`, not here.
     NotTestableHere,
     Failed(String),
 }
@@ -314,7 +314,7 @@ async fn every_surface_yields_a_scrobbleable_artist() {
     // Single-artist albums: the case that shipped broken. Compilations keep a per-row artist, so
     // these are deliberately all one-artist records.
     for q in ["Rumours Fleetwood Mac", "Midnights Taylor Swift", "IGOR Tyler The Creator"] {
-        let cards = it.search_cards(c, q, "albums").await.expect("album search");
+        let cards = it.search_cards(c, q, "albums").await.expect("album search").items;
         let Some(card) = cards.iter().find(|b| b.kind == "album") else {
             problems.push(format!("album search {q:?} returned no album card"));
             continue;
@@ -665,8 +665,8 @@ async fn rustypipe_url_streams_to_the_end() {
     assert!(resp.status().is_success(), "rustypipe URL serves only its first MiB (issue #292)");
 }
 
-/// The two community registries `src-tauri/src/cipher/config.rs` reads. Duplicated here on purpose:
-/// they live in `limusic-app`, which this crate cannot depend on, and a nightly that had to build
+/// The two community registries `crates/core/src/cipher/config.rs` reads. Duplicated here on purpose:
+/// they live in `limusic-core`, which this crate cannot depend on, and a nightly that had to build
 /// libmpv and WebKitGTK to check a JSON file would not be run.
 // ponytail: hand-synced with `cipher::config::REGISTRY_URLS`. If that list ever changes, change
 // this; the cost of being wrong is a false red on a nightly, not a shipped bug.
@@ -705,7 +705,7 @@ fn player_hash_reads_both_url_shapes() {
 ///
 /// Every ciphered client (WEB_REMIX, TVHTML5_SIMPLY, WEB_CREATOR) depends on this, and static
 /// extraction of the sig and `n` functions is dead on the 2025+ VM-dispatch players, so the
-/// registries are the only way in (`src-tauri/src/cipher/config.rs:4-7`). A red here means YouTube
+/// registries are the only way in (`crates/core/src/cipher/config.rs:4-7`). A red here means YouTube
 /// has rotated and the registries have not caught up: the app degrades to VISIONOS alone until
 /// they do. **That is a YouTube-side event, not a code regression.**
 #[tokio::test]

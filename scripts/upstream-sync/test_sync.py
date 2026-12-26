@@ -56,7 +56,7 @@ class FlowTests(unittest.TestCase):
 
         def fake_git(*args, **kwargs):
             calls.append(args)
-            output = '{"version":"1.5.0-rc.1"}' if args[0] == 'show' else 'sha\n'
+            output = '[package]\nversion = "1.5.0-rc.1"' if args[0] == 'show' else 'sha\n'
             return SimpleNamespace(stdout=output, stderr='', returncode=1 if args[0] == 'merge-base' else 0)
 
         with patch.object(sync, 'gh', side_effect=fake_gh), patch.object(sync, 'git', side_effect=fake_git), patch.object(sync, 'notice') as issue:
@@ -87,7 +87,7 @@ class FlowTests(unittest.TestCase):
             if args[:2] == ('rev-parse', 'origin/master'):
                 return result('base-sha\n')
             if args[0] == 'show':
-                return result('{"version":"1.4.0-rc.4"}')
+                return result('[package]\nversion = "1.4.0-rc.4"')
             if args[:2] == ('merge-base', '--is-ancestor'):
                 return result(returncode=1)
             if args[0] == 'merge' and '--no-ff' in args:
@@ -118,7 +118,7 @@ class FlowTests(unittest.TestCase):
 
         def fake_git(*args, **kwargs):
             if args[0] == 'show':
-                return SimpleNamespace(stdout='{"version":"1.4.1"}', stderr='', returncode=0)
+                return SimpleNamespace(stdout='[package]\nversion = "1.4.1"', stderr='', returncode=0)
             if args[0] == 'push':
                 return SimpleNamespace(stdout='', stderr='workflow update requires workflows permission', returncode=1)
             return SimpleNamespace(stdout='sha\n' if args[0] == 'rev-parse' else '',
@@ -149,7 +149,7 @@ class FlowTests(unittest.TestCase):
         def fake_git(*args, **kwargs):
             calls.append(args)
             if args[0] == 'show':
-                return SimpleNamespace(stdout='{"version":"1.4.0-rc.4"}', stderr='', returncode=0)
+                return SimpleNamespace(stdout='[package]\nversion = "1.4.0-rc.4"', stderr='', returncode=0)
             return SimpleNamespace(stdout='sha\n' if args[0] == 'rev-parse' else '',
                                    stderr='', returncode=1 if args[0] == 'merge-base' else 0)
 
@@ -177,7 +177,7 @@ class FlowTests(unittest.TestCase):
         def fake_git(*args, **kwargs):
             calls.append(args)
             if args[0] == 'show':
-                return SimpleNamespace(stdout='{"version":"1.4.0-rc.4"}', stderr='', returncode=0)
+                return SimpleNamespace(stdout='[package]\nversion = "1.4.0-rc.4"', stderr='', returncode=0)
             output = 'upstream-sha\n' if args[0] == 'rev-parse' else ''
             return SimpleNamespace(stdout=output, stderr='', returncode=1 if args[0] == 'merge-base' else 0)
 
@@ -234,7 +234,7 @@ class FlowTests(unittest.TestCase):
                     if args[:2] == ('show', '-s'):
                         return result(f'{old_base} {current if case == "different_parents" else old_upstream}')
                     if args[0] == 'show':
-                        return result('{"version":"1.5.0-rc.3"}')
+                        return result('[package]\nversion = "1.5.0-rc.3"')
                     if args[0] == 'ls-remote':
                         return result(f'{old}\trefs/heads/{sync.BRANCH}\n')
                     if args[:2] == ('merge-base', '--is-ancestor'):

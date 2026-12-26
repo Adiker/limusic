@@ -50,49 +50,174 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: python3 scripts/fork-release/prepare.py
 
-  linux:
+  desktop:
     needs: prepare
     if: needs.prepare.outputs.build == 'true'
-    uses: ./.github/workflows/linux-release.yml
+    uses: ./.github/workflows/native.yml
     with:
-      tag: ${{ needs.prepare.outputs.tag }}
-    secrets: inherit
-  windows:
-    needs: prepare
-    if: needs.prepare.outputs.build == 'true'
-    uses: ./.github/workflows/windows-release.yml
-    with:
-      tag: ${{ needs.prepare.outputs.tag }}
-    secrets: inherit
-  macos:
-    needs: prepare
-    if: needs.prepare.outputs.build == 'true'
-    uses: ./.github/workflows/macos-release.yml
-    with:
-      tag: ${{ needs.prepare.outputs.tag }}
-    secrets: inherit
-  rpm:
-    needs: prepare
-    if: needs.prepare.outputs.build == 'true'
-    uses: ./.github/workflows/rpm-release.yml
-    with:
-      tag: ${{ needs.prepare.outputs.tag }}
-    secrets: inherit
-  arch:
-    needs: prepare
-    if: needs.prepare.outputs.build == 'true'
-    uses: ./.github/workflows/arch-release.yml
-    with:
-      tag: ${{ needs.prepare.outputs.tag }}
+      source_sha: ${{ needs.prepare.outputs.sha }}
     secrets: inherit
 
+  apple:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    uses: ./.github/workflows/native-macos.yml
+    with:
+      source_sha: ${{ needs.prepare.outputs.sha }}
+    secrets: inherit
+
+  arch:
+    needs: [prepare, desktop]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: limusic-native-linux-deb
+          path: pkg/arch
+      - name: Package native binaries for Arch
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/arch"
+          docker run --rm -v "$PWD/pkg/arch:/input:ro" -v "$RUNNER_TEMP/arch:/out" -e TAG archlinux:base-devel bash -euc '
+            useradd -m builder
+            cd /home/builder
+            cp /input/{PKGBUILD,*.deb} .
+            chown builder:builder PKGBUILD *.deb
+            runuser -u builder -- env PKG_VERSION="${TAG#v}" makepkg --nodeps --clean
+            cp *.pkg.tar.zst /out/
+          '
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: limusic-native-arch
+          path: ${{ runner.temp }}/arch/*.pkg.tar.zst
+          if-no-files-found: error
+
+  sign:
+    needs: [prepare, desktop, apple, arch]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: read
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+      CLASSIC: 1.6.0
+    steps:
+      - name: Names
+        run: |
+          VERSION="${TAG#v}"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          {
+            echo "APPIMAGE=out/limusic_${VERSION}_amd64.AppImage"
+            echo "DEB=out/limusic_${VERSION}_amd64.deb"
+            echo "RPM=out/limusic-$VERSION-1.x86_64.rpm"
+            echo "SETUP=out/limusic_${VERSION}_x64-setup.exe"
+            echo "DMG=out/limusic_${VERSION}_aarch64.dmg"
+            echo "APPTAR=out/limusic_${VERSION}_aarch64.app.tar.gz"
+          } >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist
+      # The build jobs checked what is inside each one; this checks each is what its name says,
+      # by its first bytes, without running it. The updater refuses a .app.tar.gz without the
+      # binary, and so does this. `grep -x .. >/dev/null`, never `grep -q`: -q quits at the first
+      # match, and tar, still listing, dies writing to the closed pipe (pipefail fails the step).
+      - name: Pack
+        run: |
+          set -euo pipefail
+          mkdir out
+          mv dist/limusic-native-arch/*.pkg.tar.zst out/
+          mv dist/limusic-native-linux/limusic-native-x86_64.AppImage "$APPIMAGE"
+          mv dist/limusic-native-linux-deb/limusic-native-x86_64.deb "$DEB"
+          mv dist/limusic-native-linux-rpm/limusic-native-x86_64.rpm "$RPM"
+          mv dist/limusic-native-windows-setup/limusic-native-setup.exe "$SETUP"
+          mv dist/limusic-native-macos/Limusic-Native.dmg "$DMG"
+          mv dist/limusic-native-macos/Limusic-Native.app.tar.gz "$APPTAR"
+          if ! cmp -s -n 4 "$APPIMAGE" <(printf '\177ELF') \
+            || ! cmp -s -i 8:0 -n 3 "$APPIMAGE" <(printf 'AI\002'); then
+            echo "::error::not an AppImage"; exit 1
+          fi
+          cmp -s -n 21 "$DEB" <(printf '!<arch>\ndebian-binary') || { echo "::error::not a .deb"; exit 1; }
+          cmp -s -n 4 "$RPM" <(printf '\355\253\356\333') || { echo "::error::not an .rpm"; exit 1; }
+          cmp -s -n 2 "$SETUP" <(printf MZ) || { echo "::error::not a Windows exe"; exit 1; }
+          [ "$(tail -c 512 "$DMG" | head -c 4)" = koly ] || { echo "::error::not a dmg"; exit 1; }
+          tar tzf "$APPTAR" | grep -x 'Limusic.app/Contents/MacOS/limusic-native' >/dev/null
+          ls -l out
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 20
+
+      # The npm CLI ships a prebuilt binary; `cargo install tauri-cli` would compile it. The same
+      # pin as the Tauri release workflows.
+      - name: Sign
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY is not set: no signature, no update"; exit 1
+          fi
+          npm install -g "@tauri-apps/cli@2.11.5"
+          # The three the updater takes; the .dmg is only downloaded.
+          for f in "$APPIMAGE" "$SETUP" "$APPTAR"; do
+            tauri signer sign "$f"
+            [ -f "$f.sig" ] || { echo "::error::tauri signer made no .sig for $f"; exit 1; }
+          done
+
+      - name: native.json
+        run: |
+          set -euo pipefail
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
+          entry() {
+            jq -n --arg url "$base/$(basename "$1")" --rawfile sig "$1.sig" '{url: $url, signature: ($sig | rtrimstr("\n"))}'
+          }
+          jq -n --arg v "$VERSION" --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --argjson linux "$(entry "$APPIMAGE")" \
+            --argjson windows "$(entry "$SETUP")" \
+            --argjson mac "$(entry "$APPTAR")" \
+            '{version: $v, notes: "", pub_date: $date,
+              platforms: {"linux-x86_64-appimage": $linux, "windows-x86_64-nsis": $windows,
+                          "darwin-aarch64-app": $mac}}' \
+            > out/native.json
+          cat out/native.json
+
+      # Refused rather than released without it: see the header.
+      - name: latest.json (the classic app's, stable only)
+        run: |
+          set -euo pipefail
+          gh release download "v$CLASSIC" --repo "$GITHUB_REPOSITORY" -p latest.json -D out
+          jq -e --arg v "$CLASSIC" '(.version | ltrimstr("v")) == $v and
+            (["linux-x86_64", "windows-x86_64", "darwin-aarch64"] - (.platforms | keys) == [])' out/latest.json \
+            || { echo "::error::v$CLASSIC's latest.json is not a whole $CLASSIC manifest"; exit 1; }
+
+      - name: Upload to the verified draft
+        run: |
+          set -euo pipefail
+          test "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          gh release upload "$TAG" out/* --clobber --repo "$GITHUB_REPOSITORY"
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq '.assets[] | "\(.name) \(.size) \(.state)"' > landed
+          for f in out/*; do
+            grep -Fx "$(basename "$f") $(stat -c %s "$f") uploaded" landed
+          done
+
   promote:
-    needs: [prepare, linux, windows, macos, rpm, arch]
+    needs: [prepare, sign]
     if: >-
       always() && needs.prepare.result == 'success' &&
-      (needs.prepare.outputs.build == 'false' ||
-       (needs.linux.result == 'success' && needs.windows.result == 'success' &&
-        needs.macos.result == 'success' && needs.rpm.result == 'success' && needs.arch.result == 'success'))
+      (needs.prepare.outputs.build == 'false' || needs.sign.result == 'success')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

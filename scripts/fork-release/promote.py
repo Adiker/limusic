@@ -45,7 +45,10 @@ def validate_assets(tag, assets, manifest):
                 f'limusic_{version}_x64-setup.exe', f'limusic_{version}_x64-setup.exe.sig',
                 f'limusic_{version}_aarch64.dmg', f'limusic_{version}_aarch64.app.tar.gz',
                 f'limusic_{version}_aarch64.app.tar.gz.sig', 'latest.json'}
-    if '-rc.' not in version:
+    native = semver(version)[0] >= 2
+    if native:
+        required |= {'native.json', f'limusic_{version}_amd64.deb'}
+    elif '-rc.' not in version:
         required |= {f'limusic_{version}_amd64.deb', f'limusic_{version}_x64_en-US.msi'}
     missing = required - names
     if missing:
@@ -61,6 +64,9 @@ def validate_assets(tag, assets, manifest):
     paths = {'linux-x86_64': f'limusic_{version}_amd64.AppImage',
              'windows-x86_64': f'limusic_{version}_x64-setup.exe',
              'darwin-aarch64': f'limusic_{version}_aarch64.app.tar.gz'}
+    if native:
+        suffix = {'linux-x86_64': 'appimage', 'windows-x86_64': 'nsis', 'darwin-aarch64': 'app'}
+        paths = {f'{key}-{suffix[key]}': name for key, name in paths.items()}
     if set(platforms) != set(paths):
         raise ValueError('Updater manifest must include all three platforms')
     repo = os.environ['GITHUB_REPOSITORY']
@@ -102,11 +108,22 @@ def main():
     if data['isPrerelease'] != ('-rc.' in tag):
         raise RuntimeError('Release has the wrong channel')
     with tempfile.TemporaryDirectory() as d:
-        run('gh', 'release', 'download', tag, '--repo', repo, '--pattern', 'latest.json', '--dir', d)
+        run('gh', 'release', 'download', tag, '--repo', repo, '--pattern', 'native.json', '--dir', d)
+        # Native builds have a separate channel. Preserve the final classic manifest verbatim.
+        for ref, folder in [(tag, 'release'), ('v1.6.0', 'classic')]:
+            run('gh', 'release', 'download', ref, '--repo', repo, '--pattern', 'latest.json',
+                '--dir', str(Path(d, folder)))
+        if Path(d, 'release/latest.json').read_bytes() != Path(d, 'classic/latest.json').read_bytes():
+            raise RuntimeError('Classic update manifest changed')
+        Path(d, 'native.json').rename(Path(d, 'latest.json'))
         manifest = json.loads(Path(d, 'latest.json').read_text())
         validate_assets(tag, data['assets'], manifest)
         run('gh', 'release', 'download', tag, '--repo', repo, '--pattern', '*.sig', '--dir', d)
-        public_key = json.loads(run('git', 'show', f'{sha}:src-tauri/tauri.conf.json').stdout)['plugins']['updater']['pubkey']
+        source = run('git', 'show', f'{sha}:native/src/update.rs').stdout
+        match = re.search(r'^const PUBKEY: &str = "([^"]+)";$', source, re.MULTILINE)
+        if not match:
+            raise RuntimeError('No native updater public key')
+        public_key = match.group(1)
         for entry in manifest['platforms'].values():
             name = entry['url'].rsplit('/', 1)[-1]
             signature = Path(d, name + '.sig').read_text().strip()
@@ -114,25 +131,25 @@ def main():
                 raise RuntimeError('Updater manifest signature does not match its asset')
             run('gh', 'release', 'download', tag, '--repo', repo, '--pattern', name, '--dir', d)
             verify_signature(public_key, Path(d, name), signature)
-        beta = run('gh', 'release', 'view', 'beta', '--repo', repo, '--json', 'isDraft,isPrerelease,assets', check=False)
-        if beta.returncode:
-            if 'release not found' not in beta.stderr.lower():
-                raise RuntimeError(f'Cannot inspect beta pointer: {beta.stderr}')
-            run('gh', 'release', 'create', 'beta', '--repo', repo, '--target', sha,
-                '--prerelease', '--latest=false', '--title', 'Beta update channel',
+        native = run('gh', 'release', 'view', 'native', '--repo', repo, '--json', 'isDraft,isPrerelease,assets', check=False)
+        if native.returncode:
+            if 'release not found' not in native.stderr.lower():
+                raise RuntimeError(f'Cannot inspect native pointer: {native.stderr}')
+            run('gh', 'release', 'create', 'native', '--repo', repo, '--target', sha,
+                '--prerelease', '--latest=false', '--title', 'Native update channel',
                 '--notes', 'Updater manifest for the latest complete fork release.')
-            beta_info = {'assets': [], 'isDraft': False, 'isPrerelease': True}
+            native_info = {'assets': [], 'isDraft': False, 'isPrerelease': True}
         else:
-            beta_info = json.loads(beta.stdout)
-        if beta_info['isDraft'] or not beta_info['isPrerelease']:
+            native_info = json.loads(native.stdout)
+        if native_info['isDraft'] or not native_info['isPrerelease']:
             raise RuntimeError('Beta pointer is not a published prerelease')
-        beta_version = None
-        if any(a['name'] == 'latest.json' for a in beta_info['assets']):
-            Path(d, 'beta').mkdir()
-            run('gh', 'release', 'download', 'beta', '--repo', repo, '--pattern', 'latest.json', '--dir', str(Path(d, 'beta')))
-            beta_version = json.loads(Path(d, 'beta', 'latest.json').read_text())['version']
+        native_version = None
+        if any(a['name'] == 'latest.json' for a in native_info['assets']):
+            Path(d, 'native').mkdir()
+            run('gh', 'release', 'download', 'native', '--repo', repo, '--pattern', 'latest.json', '--dir', str(Path(d, 'native')))
+            native_version = json.loads(Path(d, 'native', 'latest.json').read_text())['version']
         # Publishing happens only after every build and manifest check succeeded. Do not move the
-        # beta pointer backwards on a retry of an older release.
+        # native pointer backwards on a retry of an older release.
         if data['isDraft']:
             run('gh', 'release', 'edit', tag, '--repo', repo, '--draft=false', '--latest=false')
         if '-rc.' not in tag:
@@ -142,8 +159,8 @@ def main():
             latest_tag = json.loads(latest.stdout)['tagName'] if latest.returncode == 0 else None
             if not latest_tag or semver(tag[1:]) >= semver(latest_tag[1:]):
                 run('gh', 'release', 'edit', tag, '--repo', repo, '--latest')
-        if not beta_version or semver(tag[1:]) >= semver(beta_version):
-            run('gh', 'release', 'upload', 'beta', str(Path(d, 'latest.json')), '--repo', repo, '--clobber')
+        if not native_version or semver(tag[1:]) >= semver(native_version):
+            run('gh', 'release', 'upload', 'native', str(Path(d, 'latest.json')), '--repo', repo, '--clobber')
 
 
 if __name__ == '__main__':
