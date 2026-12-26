@@ -34,6 +34,21 @@ class ReleaseValidationTests(unittest.TestCase):
     def test_complete_rc(self):
         validate_assets(self.tag, self.assets, self.manifest)
 
+    def test_native_packages_and_updater_keys(self):
+        names = [name.replace(self.version, '2.0.0').replace('1.4.0rc.10', '2.0.0')
+                 for name in self.files] + ['native.json', 'limusic_2.0.0_amd64.deb']
+        assets = [dict(name=name, state='uploaded', size=1) for name in names]
+        platforms = {key + '-' + suffix: dict(url=value['url'].replace(self.version, '2.0.0'), signature='sig')
+                     for (key, value), suffix in zip(self.manifest['platforms'].items(), ['appimage', 'nsis', 'app'])}
+        manifest = dict(version='2.0.0', platforms=platforms)
+        validate_assets('v2.0.0', assets, manifest)
+        for missing in names:
+            with self.subTest(missing=missing), self.assertRaises(ValueError):
+                validate_assets('v2.0.0', [a for a in assets if a['name'] != missing], manifest)
+        platforms['linux-x86_64'] = platforms.pop('linux-x86_64-appimage')
+        with self.assertRaises(ValueError):
+            validate_assets('v2.0.0', assets, manifest)
+
     def test_incomplete_packages_block_promotion(self):
         for name in self.files:
             with self.subTest(name=name), self.assertRaises(ValueError):

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Prepare (never merge) one upstream-release pull request for the fork."""
 import json
+import tomllib
 import os
 import re
 import subprocess
@@ -120,7 +121,7 @@ def main():
         return
     release, upstream_sha = pending
     tag = release['tag_name']
-    source_config = json.loads(git('show', f'{base_sha}:src-tauri/tauri.conf.json').stdout)
+    source_config = tomllib.loads(git('show', f'{base_sha}:native/Cargo.toml').stdout)['package']
     current = version('v' + source_config['version'])
     if current is None:
         raise RuntimeError('Current app version is not a supported stable or RC version')

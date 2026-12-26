@@ -1,58 +1,21 @@
-# Maintainer: Adiker
+# The release job supplies the verified build from the same commit.
 pkgname=limusic
-pkgver=0.8.1
-pkgrel=4
-pkgdesc='Desktop YouTube Music client built with Tauri'
+pkgver=${PKG_VERSION:-2.0.0}
+pkgver=${pkgver//-/}
+pkgrel=1
+pkgdesc='Native desktop YouTube Music client'
 arch=('x86_64')
-url='https://github.com/SimoHypers/limusic'
+url='https://github.com/Adiker/limusic'
 license=('GPL-3.0-or-later')
-depends=(
-  'gtk3'
-  'webkit2gtk-4.1'
-  'libayatana-appindicator'
-  'librsvg'
-  'mpv'
-  'openssl'
-  'dbus'
-  'gstreamer'
-  'gst-plugins-base'
-  'gst-plugins-good'
-  'gst-libav'
-)
-makedepends=('base-devel' 'git' 'rustup' 'nodejs' 'npm' 'mold')
-_source_repo="${LIMUSIC_SOURCE_REPO:-Adiker/limusic}"
-_source_ref="${LIMUSIC_SOURCE_REF:-refs/tags/v${pkgver}}"
-_source_dir="${LIMUSIC_SOURCE_DIR:-${pkgname}-${pkgver}}"
-source=(
-  "$pkgname-$pkgver.tar.gz::https://github.com/${_source_repo}/archive/${_source_ref}.tar.gz"
-  'limusic.desktop'
-)
-sha256sums=('SKIP' 'SKIP')
-
-build() {
-  cd "$srcdir/$_source_dir"
-
-  rustup toolchain install stable --profile minimal
-  export RUSTUP_TOOLCHAIN=stable
-  # Match the linker already used successfully by the Linux release workflow.
-  export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=mold"
-
-  local npm_prefix="$srcdir/.npm-global"
-  npm_config_prefix="$npm_prefix" npm install --global pnpm@10 "@tauri-apps/cli@^2"
-  export PATH="$npm_prefix/bin:$PATH"
-  (cd ui && pnpm install --frozen-lockfile)
-  (cd ui && pnpm build)
-  tauri build --no-bundle --config '{"build":{"beforeBuildCommand":""}}'
-}
+depends=('mpv' 'webkit2gtk-4.1' 'gtk3' 'libxkbcommon-x11' 'wayland' 'fontconfig' 'openssl' 'dbus')
+optdepends=('vulkan-driver: hardware accelerated rendering')
+options=('!strip' '!debug')
+source=('limusic-native-x86_64.deb')
+sha256sums=('SKIP')
 
 package() {
-  cd "$srcdir/$_source_dir"
-
-  install -Dm755 target/release/limusic-app "$pkgdir/usr/bin/limusic"
-  install -Dm644 "$srcdir/limusic.desktop" \
-    "$pkgdir/usr/share/applications/limusic.desktop"
-  install -Dm644 src-tauri/icons/icon.png \
-    "$pkgdir/usr/share/icons/hicolor/128x128/apps/limusic.png"
-  install -Dm644 LICENSE \
-    "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  bsdtar -xf "$srcdir"/data.tar.* -C "$pkgdir" ./usr
+  test -x "$pkgdir/usr/lib/limusic-native/limusic-native"
+  test -x "$pkgdir/usr/lib/limusic-native/limusic-login"
+  ln -s limusic-native "$pkgdir/usr/bin/limusic"
 }

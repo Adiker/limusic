@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Validate provenance and prepare a draft for one merged upstream release."""
 import json
+import tomllib
 import os
 import re
 import subprocess
@@ -30,7 +31,10 @@ def main():
                  p['head']['ref'] == 'automation/upstream-release')]
     if len(matching) != 1:
         raise RuntimeError('Commit must be the merge commit of a merged sync PR')
-    config = json.loads(run('git', 'show', f'{sha}:src-tauri/tauri.conf.json').stdout)
+    config = tomllib.loads(run('git', 'show', f'{sha}:native/Cargo.toml').stdout)['package']
+    engine = tomllib.loads(run('git', 'show', f'{sha}:Cargo.toml').stdout)['workspace']['package']
+    if engine['version'] != config['version']:
+        raise RuntimeError('Engine and native app versions differ')
     tag = 'v' + config['version']
     if not TAG.fullmatch(tag) or (os.environ.get('INPUT_TAG') and os.environ['INPUT_TAG'] != tag):
         raise RuntimeError('Tag and source version do not match')
@@ -59,17 +63,6 @@ def main():
         raise RuntimeError(f'Cannot inspect release: {old.stderr}')
     with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
         print(f'tag={tag}\nsha={sha}\nbuild={str(not published).lower()}', file=out)
-    # Platform workflows merge their signed entries into this starter manifest.
-    assets = json.loads(run('gh', 'release', 'view', tag, '--repo', repo, '--json', 'assets').stdout)['assets']
-    if not any(a['name'] == 'latest.json' for a in assets):
-        if published:
-            raise RuntimeError('Published release has no manifest; refusing to modify it')
-        import datetime
-        manifest = {'version': tag[1:], 'notes': f'Fork build of upstream {tag}',
-                    'pub_date': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'platforms': {}}
-        with open('latest.json', 'w') as f:
-            json.dump(manifest, f)
-        run('gh', 'release', 'upload', tag, 'latest.json', '--repo', repo)
 
 
 if __name__ == '__main__':

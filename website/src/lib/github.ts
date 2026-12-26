@@ -14,7 +14,6 @@ export interface RepoInfo {
   arch: string | null
   appimage: string | null
   exe: string | null
-  msi: string | null
   dmg: string | null
 }
 
@@ -26,7 +25,6 @@ const empty: RepoInfo = {
   arch: null,
   appimage: null,
   exe: null,
-  msi: null,
   dmg: null,
 }
 
@@ -50,7 +48,6 @@ export function useGitHub(): RepoInfo {
           arch: find(d.assets, n => n.endsWith('.pkg.tar.zst')),
           appimage: find(d.assets, n => n.endsWith('.AppImage')),
           exe: find(d.assets, n => n.endsWith('.exe')),
-          msi: find(d.assets, n => n.endsWith('.msi')),
           dmg: find(d.assets, n => n.endsWith('.dmg')),
         })),
       )

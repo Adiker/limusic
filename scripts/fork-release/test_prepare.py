@@ -22,7 +22,9 @@ class PreparationTests(unittest.TestCase):
                 return result(json.dumps([{'merged_at':'today', 'base':{'ref':'master'},
                     'merge_commit_sha':sha, 'head':{'ref':'codex/sync-upstream-rc'}}]))
             if args[:2] == ('git', 'show'):
-                return result('{"version":"1.4.0-rc.10"}')
+                if args[2].endswith(':Cargo.toml'):
+                    return result('[workspace.package]\nversion = "1.4.0-rc.10"')
+                return result('[package]\nversion = "1.4.0-rc.10"')
             if args[:2] == ('gh', 'api'):
                 return result('{"draft":false,"prerelease":true}')
             if args[:2] == ('git', 'ls-remote'):
